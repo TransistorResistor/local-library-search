@@ -13,6 +13,8 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from tkinter.scrolledtext import ScrolledText
 from .store import Library
+from .source_actions import COPY_LINK, ClipboardLink, load_actions, source_context
+from .source_clipboard import copy_to_clipboard
 from .ingest import refresh
 from .model import validate_cache
 from .timing import complete_timing,format_timing
@@ -430,7 +432,49 @@ class App:
             detail='\n'.join([source['title'],source['locator']]+[f'{k}: {source[k]}' for k in ('added_at','modified_at','published_at') if source.get(k)])
             widget.tag_bind(tag,'<Enter>',lambda e,t=detail,w=widget:(w.configure(cursor='hand2'),self.hint(e,t)))
             widget.tag_bind(tag,'<Leave>',lambda e,w=widget:(w.configure(cursor='xterm'),self.hide_hint()))
+            database = self.library_key[0] if self.library_key else None
+            widget.tag_bind(tag,'<Button-3>',lambda e,s=dict(source),db=database:self.source_actions_menu(e,s,db))
             widget.tag_bind(tag,'<Button-1>',lambda e,s=dict(source),r=evidence_result:self.inspect_citation(s,r) if r is not None else self.open_link(s))
+
+    def source_actions_menu(self, event, source, database):
+        self.hide_hint()
+        try:
+            context = source_context(source)
+        except ValueError:
+            return
+        previous = getattr(self, '_source_action_menu', None)
+        if previous is not None:
+            previous.destroy()
+        menu = self._source_action_menu = tk.Menu(self.root, tearoff=False)
+        actions = [COPY_LINK]
+        filename = self.raw.get('source_actions_file')
+        if filename:
+            try:
+                actions.extend(load_actions(self.path.parent / filename))
+            except Exception as exc:
+                messagebox.showerror('Source actions', str(exc), parent=self.root)
+        for action in actions:
+            if context.kind in action.kinds:
+                menu.add_command(
+                    label=action.label,
+                    command=lambda selected=action: self.run_source_action(selected, source, database),
+                )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def run_source_action(self, action, source, database):
+        try:
+            context = source_context(source, database if action is not COPY_LINK else None)
+            result = action.callback(context)
+            if isinstance(result, ClipboardLink):
+                copy_to_clipboard(self.root, result)
+                self.status.set('Source link copied')
+            elif isinstance(result, str):
+                self.status.set(result)
+        except Exception as exc:
+            messagebox.showerror(action.label, str(exc), parent=self.root)
 
     def inspect_citation(self,source,result):
         from .evidence_viewer import show

@@ -359,3 +359,22 @@ Ask supports local saved conversations, multiline input, retry/copy/export and a
 ## Standalone metadata extraction demo
 
 Use [demo_metadata_extraction.py](demo_metadata_extraction.py) to extract reviewable metadata from any number of source row IDs in your own local text file. It reads the library without modifying it and creates an HTML/JSON report with evidence, exact evaluated excerpts, filenames, paths and original-source links. See the [demo setup and prompt guide](METADATA_DEMO_README.md) before running. Source-ID lists, documents and generated reports are not included in this repository.
+
+
+## Source actions
+
+Right-click a source in Chat or Ask and choose **Copy link for email**. PDFs
+copy a filename and file URI. Web clips copy the title and original web URL.
+On Windows the clipboard also includes an HTML hyperlink. PDF links need a
+path the recipient can access.
+
+To add menu items, set `"source_actions_file": "source-actions.example.py"`
+in the app config. Relative paths are resolved beside the config file. The
+module's `ACTIONS` list controls menu order and which source kinds can use each
+action. Use a Python file you trust, since it runs with your app's permissions.
+
+Each callback receives a `SourceContext` with title, kind, cited PDF page,
+PDF path or web URL, and a metadata dictionary. Custom fields use current
+extracted or accepted values, with manual overrides taking precedence.
+Return a `ClipboardLink` to copy a link, a string to show a status message,
+or `None` after performing an action.
