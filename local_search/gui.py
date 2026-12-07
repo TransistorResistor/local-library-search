@@ -61,11 +61,10 @@ class App:
         else:self.raw={'database':'data/library.sqlite3','sources':[],'model':{'context':12000,'output':2000,'gpu_layers':0,'cache_k':'f16','cache_v':'f16','thinking':False}}
         style=ttk.Style(root);style.configure('TNotebook.Tab',padding=(12,6))
         top=ttk.Frame(root,padding=(14,10));top.pack(fill='x')
-        ttk.Label(top,text='Local Library Search',font=('Segoe UI',16,'bold')).pack(side='left')
         self.model_status=tk.StringVar(value='Model: not loaded')
         ttk.Label(top,textvariable=self.model_status).pack(side='right')
         ttk.Button(top,text='Metadata review…',command=self.launch_metadata_review).pack(side='right',padx=8)
-        self.stop=ttk.Button(top,text='Stop operation',command=self.cancel.set,state='disabled');self.stop.pack(side='right',padx=10)
+        self.stop=ttk.Button(top,text='Stop operation',command=self.cancel.set,state='disabled')
         self.status_label=ttk.Label(root,textvariable=self.status,padding=(14,8),wraplength=1050)
         self.status_label.pack(side='bottom',fill='x')
         self.tabs=ttk.Notebook(root);self.tabs.pack(fill='both',expand=True,padx=12,pady=(0,4))
@@ -188,7 +187,6 @@ class App:
         self.button(actions,'Save settings',self.save,side='left')
         self.button(actions,'Refresh index',self.ingest,side='left',padx=5)
         self.button(actions,'Index status',self.index_status,side='left')
-        self.button(actions,'Metadata review…',self.launch_metadata_review,side='left',padx=5)
         ttk.Label(actions,text='Changes apply on the next operation.').pack(side='right',padx=8)
         model_actions=ttk.Frame(model_page);model_actions.pack(fill='x',pady=8)
         self.button(model_actions,'Load & test model',self.model_check,side='left')
@@ -307,7 +305,7 @@ class App:
         return True
 
     def cfg(self):
-        from .__main__ import configuration
+        from .configuration import configuration
         return configuration(self.path)
 
     def resize_labels(self,event):
@@ -326,7 +324,16 @@ class App:
 
     def effort_changed(self,value=None):
         modes=('quick','balanced','thorough')
-        self.effort.set('legacy' if self.legacy_policy.get() else modes[max(0,min(2,round(self.effort_level.get())))])
+        if self.legacy_policy.get():
+            self.effort_level.set(-1)
+            self.legacy_indicator.pack(side='left',padx=5)
+            self.effort.set('legacy')
+        else:
+            index=round(self.effort_level.get())
+            index=index if 0<=index<len(modes) else 1
+            self.effort_level.set(index)
+            self.legacy_indicator.pack_forget()
+            self.effort.set(modes[index])
 
     def build_search(self):
         from .gui_views import build_views
@@ -347,12 +354,36 @@ class App:
         self.select_trace()
 
     def append_chat(self,speaker,text,sources=(),result=None,record=True):
-        self.chat.configure(state='normal');self.chat.insert('end',speaker+'\n','speaker');start=self.chat.index('end-1c');self.chat.insert('end',text+'\n')
+        self.chat.configure(state='normal')
+        self.chat.insert('end',speaker+'\n','speaker')
+        start=self.chat.index('end-1c')
+        display_text=text
+        if speaker=='Assistant':
+            from .chat_rendering import insert_markdown
+            display_text=insert_markdown(self.chat,text)
+        else:
+            self.chat.insert('end',text)
+        self.chat.insert('end','\n')
         prefix='chat-'+str(self.question_serial)+'-source-'
-        self.source_links(sources,self.chat,prefix=prefix,evidence_result=result)
+        if sources:
+            toggle=prefix+'toggle'
+            group=prefix+'group'
+            self.chat.insert('end',f"\nSources ({len({source['id'] for source in sources})})  ▸\n",toggle)
+            self.chat.tag_configure(toggle,foreground='#145da0',underline=True)
+            first=self.chat.index('end-1c')
+            self.source_links(sources,self.chat,prefix=prefix,evidence_result=result,heading=False)
+            self.chat.tag_add(group,first,'end-1c')
+            self.chat.tag_configure(group,elide=True)
+            self.chat.tag_bind(toggle,'<Button-1>',lambda event,tag=group:self.toggle_chat_sources(tag))
         available={source['id'] for source in sources}
-        for match in re.finditer(r'\[(\d+)\]',text):
+        for match in re.finditer(r'\[(\d+)\]',display_text):
             if int(match[1]) in available:self.chat.tag_add(prefix+match[1],start+'+'+str(match.start())+'c',start+'+'+str(match.end())+'c')
+        if speaker=='Assistant':
+            action=prefix+'copy'
+            self.chat.insert('end','Copy answer',action)
+            self.chat.tag_configure(action,foreground='#145da0',underline=True)
+            self.chat.tag_bind(action,'<Button-1>',lambda event,value=text:self.copy_source_text(value))
+            self.chat.insert('end','\n')
         if record:self.transcript.append({'speaker':speaker,'text':text,'sources':list(sources),'turn_id':self.conversation_turn})
         self.chat.insert('end','\n')
         if len(self.chat.get('1.0','end-1c'))>200000:self.chat.delete('1.0','end-200000c')
@@ -419,10 +450,15 @@ class App:
         self.tooltip.geometry(f'+{event.x_root+12}+{event.y_root+16}')
         ttk.Label(self.tooltip,text=text,padding=8,wraplength=850,relief='solid').pack()
 
-    def source_links(self,sources,widget=None,prefix='source-',evidence_result=None):
+    def toggle_chat_sources(self, tag):
+        hidden=self.root.tk.getboolean(self.chat.tag_cget(tag,'elide'))
+        self.chat.tag_configure(tag,elide=not hidden)
+        return 'break'
+
+    def source_links(self,sources,widget=None,prefix='source-',evidence_result=None,heading=True):
         if not sources:return
         widget=widget or self.output
-        widget.insert('end','\n\nSources (hover for title, path and dates):\n')
+        if heading:widget.insert('end','\n\nSources (hover for title, path and dates):\n')
         displayed=set()
         for source in sources:
             if source['id'] in displayed:continue
@@ -436,6 +472,22 @@ class App:
             widget.tag_bind(tag,'<Button-3>',lambda e,s=dict(source),db=database:self.source_actions_menu(e,s,db))
             widget.tag_bind(tag,'<Button-1>',lambda e,s=dict(source),r=evidence_result:self.inspect_citation(s,r) if r is not None else self.open_link(s))
 
+    def search_source_menu(self, event):
+        if not self.result_is_current():
+            return
+        item=self.hits.get(self.tree.identify_row(event.y))
+        if item is None:
+            return
+        locations=item.get('locations')
+        source=dict(locations[0],id=locations[0]['source_id']) if locations else item
+        database=self.library_key[0] if self.library_key else None
+        return self.source_actions_menu(event,source,database)
+
+    def copy_source_text(self,value):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(value)
+        self.status.set('Copied to clipboard')
+
     def source_actions_menu(self, event, source, database):
         self.hide_hint()
         try:
@@ -446,6 +498,12 @@ class App:
         if previous is not None:
             previous.destroy()
         menu = self._source_action_menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(label='Open original',command=lambda:self.open_link(source))
+        if context.path is not None:
+            menu.add_command(label='Open containing folder',command=lambda:self.open_source_folder(context.path))
+            menu.add_command(label='Copy file path',command=lambda:self.copy_source_text(str(context.path)))
+        menu.add_command(label='View metadata',command=lambda:self.show_source_metadata(source,database))
+        menu.add_separator()
         actions = [COPY_LINK]
         filename = self.raw.get('source_actions_file')
         if filename:
@@ -463,6 +521,19 @@ class App:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+
+    def open_source_folder(self,path):
+        try:
+            os.startfile(str(path.parent))
+        except OSError as error:
+            messagebox.showerror('Open containing folder',str(error),parent=self.root)
+
+    def show_source_metadata(self,source,database):
+        try:
+            context=source_context(source,database)
+            self.display_report({'metadata':context.metadata,'field_origins':context.metadata_origins})
+        except Exception as error:
+            messagebox.showerror('Source metadata',str(error),parent=self.root)
 
     def run_source_action(self, action, source, database):
         try:
@@ -562,6 +633,20 @@ class App:
         label='Sync needs attention: '+state['error'] if state.get('error') else 'Changes waiting to sync' if state['pending'] else 'Published snapshot up to date'
         self.sync_summary.set(label+' · Working locally: '+str(state.get('local_path',local_path)))
 
+    def submit_composer(self):
+        if not self.busy:
+            self.question_model()
+        elif self.ask_active and self.active_steering is not None:
+            try:
+                text=self.question_entry.get('1.0','end-1c').strip()
+                item=self.active_steering.put(text)
+            except ValueError as error:
+                self.status.set(str(error))
+                return
+            self.question.set('')
+            self.status.set(f"Instruction {item['id']} queued")
+            self.emit({'type':'steering','status':'queued',**item})
+
     def queue_steering(self):
         try:
             if self.active_steering is None:raise ValueError('Start a model question before queuing an instruction')
@@ -635,10 +720,15 @@ class App:
     def submit(self,work,callback=None,inference=False):
         if self.busy:return
         self.busy=True;self.cancel.clear();self.status.set('Working…')
+        self.ask_round=0;self.ask_rate=None
         self.metrics.set('')
         self.timing_details.configure(state='normal');self.timing_details.delete('1.0','end');self.timing_details.configure(state='disabled')
         for c in self.controls:c.configure(state='disabled')
-        self.stop.configure(state='normal' if inference or self.ingesting else 'disabled')
+        if inference or self.ingesting:
+            self.stop.configure(state='normal')
+            self.stop.pack(side='right',padx=10)
+        self.send_button.configure(text='Guide' if inference and self.ask_active else 'Send',
+                                   state='normal' if inference and self.ask_active else 'disabled')
         self.jobs.put((work,callback))
         self.operation_started=time.perf_counter()
 
@@ -658,6 +748,13 @@ class App:
             name=Path(json.loads(self.model_key).get('path','')).name if self.model is not None and self.model_key else ''
             self.model_status.set('Model loaded: '+name if self.model is not None else 'Model: not loaded')
         if self.ingesting:self.display_ingest_progress()
+        if self.ask_active and self.busy:
+            elapsed=time.perf_counter()-self.operation_started
+            progress=[f'{elapsed:.0f}s']
+            if self.ask_round:progress.insert(0,f'Round {self.ask_round}')
+            if self.ask_rate is not None:progress.append(f'{self.ask_rate:.1f} tok/s')
+            self.ask_progress.set(' · '.join(progress))
+        else:self.ask_progress.set('')
         # A fixed-size queue plus batched UI writes bounds streaming overhead and memory.
         text=[];thought=[]
         def split(parts):
@@ -669,10 +766,12 @@ class App:
             elif event['type']=='stream_end':
                 split(self.display_stream.feed('',final=True))
                 rate=event.get('approx_decode_tokens_per_second')
+                if self.ask_active:self.ask_rate=rate
                 if self.ask_active and rate is not None and self.trace_choice.get()=='Current turn':
                     previous=self.timing_details.get('1.0','end-1c')
                     self.replace_text(self.timing_details,previous+f'Generation {previous.count(chr(10))+1}: ~{rate:.1f} decode tok/s\n')
             elif event['type']=='round':
+                if self.ask_active:self.ask_round=event['round']
                 split(self.display_stream.feed('',final=True))
                 from .display_stream import DisplayStream
                 self.display_stream=DisplayStream(event.get('thinking',False))
@@ -718,7 +817,7 @@ class App:
                 self.ingesting=False;self.ingest_bar.stop()
             if self.closing:self.root.destroy();return
             for c in self.controls:c.configure(state='normal')
-            self.stop.configure(state='disabled');self.refresh_navigation()
+            self.stop.pack_forget();self.send_button.configure(text='Send',state='normal');self.refresh_navigation()
             if error:
                 if self.ask_active:
                     self.ask_active=False;self.chat_status.set('Could not complete this answer.');self.reading_titles=[];self.reading_status.set('');self.append_chat('Assistant','Could not complete this answer: '+error)
@@ -793,9 +892,11 @@ class App:
     def search(self,offset=0):
         if not self.ensure_active():return
         config=self.cfg();query=self.search_query.get();options=dict(after=self.after.get() or None,before=self.before.get() or None,date_field=self.date_field.get(),sort=self.sort.get(),limit=20,offset=offset,exact_count=self.exact_count.get(),input_mode=self.search_input_mode.get(),_relevance_question=self.relevance_question.get().strip())
-        if offset and getattr(self,'search_request',None):
-            query,options=self.search_request;options=dict(options,offset=offset)
-        else:self.search_request=(query,dict(options))
+        options['collection']=self.search_collection.get().strip() or None
+        options['source_kind']={'PDF':'pdf','Web clip':'webclip'}.get(self.search_kind.get())
+        request=(query,dict(options,offset=0),config.get('reranker'),self.library_origin(config))
+        if offset and request!=getattr(self,'search_request',None):
+            offset=0;options['offset']=0
         submitted=time.perf_counter()
         def work():
             started=time.perf_counter();lib=self.get_library(config);opened=time.perf_counter()
@@ -817,17 +918,27 @@ class App:
             return result
         def show(result):
             render_started=time.perf_counter()
-            self.result_origin=self.library_origin(config);self.result_versions=result['document_versions'];self.open_doc=None;self.next_char=None
+            self.result_origin=self.library_origin(config)
+            self.result_versions={**self.result_versions,**result['document_versions']} if offset else result['document_versions']
+            if not offset:self.open_doc=None;self.next_char=None
             self.next_offset=result['next_offset'];self.result_mode='search'
             rank=result.get('rerank',{});label='Question-ranked · bounded reranked shortlist' if rank.get('applied') else 'Newest first — reranker bypassed' if options['sort']=='newest' else 'Keyword order — reranker unavailable ('+str(rank.get('reason'))+')' if rank and rank.get('reason')!='no_candidates' else 'Keyword order'
             pool=(' · '+str(result['candidate_count'])+' candidates'+(' · additional keyword matches outside this pool' if result.get('lexical_has_more') else '')) if result.get('match_scope')=='candidate_pool' else ''
             self.result_summary.set(str(len(result['results']))+' passages on this page · '+label+pool+(' · more available' if self.next_offset is not None else ''))
-            self.tree.delete(*self.tree.get_children());self.hits={}
-            for i,hit in enumerate(result['results']):
+            self.search_request=request
+            self.tree.heading('date',text={'added_at':'Added','modified_at':'Modified','published_at':'Published'}[options['date_field']])
+            if not offset:
+                self.tree.delete(*self.tree.get_children());self.hits={}
+            for i,hit in enumerate(result['results'],start=len(self.hits)):
                 self.hits[str(i)]=hit;loc=hit['locations'][0]
                 self.tree.insert('','end',iid=str(i),values=(loc['title'],hit['location_count'],hit['newest'] or 'unknown',hit['text'][:200]))
-            total=result['total_unique_passages'];self.show((f'{total} unique passages.' if total is not None else 'Exact total not requested.')+' Showing up to 20.\n'+result['date_note']+'\nCompiled FTS5: '+result['query'])
-            self.source_links([dict(id=h['locations'][0]['source_id'],**{k:v for k,v in h['locations'][0].items() if k!='source_id'}) for h in result['results']])
+            if not offset:
+                children=self.tree.get_children()
+                if children:
+                    self.tree.selection_set(children[0]);self.tree.focus(children[0])
+                else:
+                    self.show('No matching passages.')
+            self.search_diagnostics={key:result.get(key) for key in ('query','date_note','timings','rerank')}
             result['timings']['render_seconds']=time.perf_counter()-render_started
             self.metrics.set('Search: '+', '.join(f"{k.removesuffix('_seconds')} {v*1000:.1f}ms" for k,v in result['timings'].items()))
         self.submit(work,show)
@@ -844,14 +955,18 @@ class App:
             library=self.get_library(config);rows=library.catalog(offset=offset,limit=50)
             return rows,self.capture_documents(library,[row.get('doc_id') for row in rows])
         def show(bundle):
-            rows,self.result_versions=bundle
+            rows,versions=bundle
+            self.result_versions={**self.result_versions,**versions} if offset else versions
             self.result_origin=self.library_origin(config);self.open_doc=None;self.next_char=None
-            self.tree.delete(*self.tree.get_children());self.hits={};self.result_mode='catalog';self.next_offset=offset+len(rows) if len(rows)==50 else None
+            if not offset:
+                self.tree.delete(*self.tree.get_children());self.hits={}
+            self.tree.heading('date',text='Added')
+            self.result_mode='catalog';self.next_offset=offset+len(rows) if len(rows)==50 else None
             self.result_summary.set(str(len(rows))+' sources on this page'+(' · more available' if self.next_offset is not None else ''))
-            for i,row in enumerate(rows):
+            for i,row in enumerate(rows,start=len(self.hits)):
                 self.hits[str(i)]=row
                 self.tree.insert('','end',iid=str(i),values=(row['title'],1,row['added_at'] or 'unknown',row['status']+' · '+row['locator']))
-            self.show('Select a document to read it. Skipped/error entries show why they were not indexed.')
+            if not offset:self.show('Select a document to read it. Skipped or failed entries show why they were omitted.')
         self.submit(work,show)
 
     def expand(self,event=None):
@@ -896,21 +1011,21 @@ class App:
         key=json.dumps(config['model'],sort_keys=True)
         if key!=self.model_key:
             self.unload()
-            from .model import GGUF
+            from .model_session import open_model
             self.emit({'type':'phase','text':'Loading model'})
-            from .inference_lock import InferenceLease
-            self.model_lease=InferenceLease()
-            try:
-                started=time.perf_counter();self.model=GGUF(**config['model']);self.model_key=key
-            except BaseException:self.model_lease.close();self.model_lease=None;raise
-            self.last_load_seconds=time.perf_counter()-started
+            self.model,self.model_lease,self.last_load_seconds=open_model(config['model'])
+            self.model_key=key
         else:self.last_load_seconds=0
         self.model.cancel_event=self.cancel;return self.model
 
     def unload(self):
-        if self.model:self.model.close();self.model=None;self.model_key=None
-        if self.model_lease:self.model_lease.close();self.model_lease=None
-        self.unload_reranker()
+        from .model_session import close_model
+        model, lease = self.model, self.model_lease
+        self.model = self.model_lease = self.model_key = None
+        try:
+            close_model(model, lease)
+        finally:
+            self.unload_reranker()
         return {'model':'unloaded'}
 
     def unload_reranker(self):

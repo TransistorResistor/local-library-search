@@ -1,0 +1,43 @@
+"""Shared app configuration for desktop and command-line entry points."""
+import json
+from pathlib import Path
+
+
+def configuration(path):
+    path=Path(path).resolve();data=json.loads(path.read_text('utf-8'))
+    if not isinstance(data.get('sources'),list):raise ValueError('Configuration requires a sources list')
+    names=[]
+    for source in data['sources']:
+        if source.get('type') not in ('folder','clipper'):raise ValueError('Source type must be folder or clipper')
+        if not source.get('name') or not source.get('path'):raise ValueError('Every source requires name and path')
+        if type(source.get('closed_snapshot',False)) is not bool:raise ValueError('closed_snapshot must be true or false')
+        if source.get('network_mode') not in (None,'closed_snapshot','export'):raise ValueError('network_mode must be closed_snapshot or export')
+        if source['type']=='clipper':
+            from .ingest import clipper_metadata_mapping
+            clipper_metadata_mapping(source)
+        names.append(source['name'])
+        source['path']=str((path.parent/Path(source['path']).expanduser()).resolve())
+        if source.get('ascii_ratio',.8)<0 or source.get('ascii_ratio',.8)>1:raise ValueError('ascii_ratio must be 0..1')
+    if len(set(names))!=len(names):raise ValueError('Source names must be unique and stable')
+    data['database']=str((path.parent/Path(data.get('database','data/library.sqlite3'))).resolve())
+    for key in ('enabled','auto_sync'):
+        if type(data.get('library_sync',{}).get(key,False)) is not bool:raise ValueError('library_sync '+key+' must be true or false')
+    viewer=data.get('pdf_viewer',{})
+    if viewer.get('viewer','acrobat') not in ('chrome','acrobat'):raise ValueError('PDF viewer must be chrome or acrobat')
+    if type(viewer.get('enabled',False)) is not bool:raise ValueError('pdf_viewer enabled must be true or false')
+    if data.get('prompts_file'):
+        data['prompts_file']=str((path.parent/Path(data['prompts_file']).expanduser()).resolve())
+    for source in data['sources']:
+        if Path(source['path'])==Path(data['database']):raise ValueError('Library database must not overwrite a source database')
+    model=data.setdefault('model',{})
+    note_tokens=data.get('agent_options',{}).get('note_tokens',6000)
+    if type(note_tokens) is not int or not 64<=note_tokens<=32768:raise ValueError('Notebook budget must be 64..32768 tokens')
+    if data.get('agent_options',{}).get('effort','legacy') not in ('legacy','quick','balanced','thorough'):raise ValueError('Invalid answer effort mode')
+    for key in ('first_turn_json','repair_invalid_json'):
+        if type(data.get('agent_options',{}).get(key,False)) is not bool:raise ValueError(key+' must be true or false')
+    if data.get('search_input_mode','simple') not in ('simple','advanced'):raise ValueError('Invalid search input mode')
+    if data.get('reranker',{}).get('model_dir'):
+        data['reranker']['model_dir']=str((path.parent/Path(data['reranker']['model_dir']).expanduser()).resolve())
+    for key in ('path','torch_lib'):
+        if model.get(key):model[key]=str((path.parent/Path(model[key]).expanduser()).resolve())
+    return data

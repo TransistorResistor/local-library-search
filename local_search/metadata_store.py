@@ -156,7 +156,12 @@ def current_source(db,ident):
 
 def commit_result(library,job,result,profile):
     db=library.db
+    from .metadata_resolver import BACKFILL_SUFFIX, protected_fields
     with nullcontext() if db.in_transaction else db:
+        automatic_backfill = profile['name'].endswith(BACKFILL_SUFFIX) and result.get('review_action')!='accept'
+        if automatic_backfill and not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')
+        blocked = protected_fields(db, job['source_id'], job['id'], include_attempts=False) if automatic_backfill else set()
         current=current_source(db,job['source_id'])
         if not current or current['source_uuid']!=job['source_uuid'] or current['text_hash']!=job['content_hash']:
             result['status']='stale'
@@ -182,7 +187,7 @@ def commit_result(library,job,result,profile):
             if state in ('failed','cancelled'):bad={field['name'] for field in profile['fields']}
             for field in profile['fields']:
                 name=field['name'];value=metadata[name]
-                if name in bad or value is None:continue
+                if name in bad or name in blocked or value is None:continue
                 overridden=db.execute('SELECT 1 FROM metadata_overrides WHERE source_uuid=? AND field=?',(job['source_uuid'],name)).fetchone()
                 if overridden:
                     if result.get('review_action')!='accept':

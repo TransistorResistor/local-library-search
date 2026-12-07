@@ -12,7 +12,9 @@ Copy `metadata-profile.example.json` to your own `metadata-profile.json`. Edit t
 python -m local_search.metadata profile --profile metadata-profile.json
 ```
 
-Supported types: string, number, integer, boolean, date, string_list, date_list and interval_list. String fields/lists can have allowed `enum` values. Dates preserve year/month/day precision; cutoff dates and reporting intervals carry scopes. Generated keywords are labelled suggestions. Every factual field requires quoted evidence by default. `auto_accept` is initially false in the starter; literal quote matching does not establish correct interpretation.
+Supported types: string, number, integer, boolean, date, string_list, date_list and interval_list. String fields/lists can have allowed `enum` values. Dates preserve year/month/day precision; cutoff dates and reporting intervals carry scopes. Generated keywords are labelled suggestions. The starter profile requires quoted evidence for its factual fields. `auto_accept` is initially false in the starter; literal quote matching does not establish correct interpretation.
+
+If a web clipper already stores a value in a custom column, map that column in the clipper source config and refresh the library to import it. The mapping applies to new and existing clips and uses no model inference. See [Importing custom web clip fields](README.md#importing-custom-web-clip-fields) for the mapping syntax and how source hooks read imported values.
 
 ### Auto-accept and manual review
 
@@ -20,7 +22,7 @@ In **Extraction controls → Edit fields / prompts**, enable auto-accept for fie
 
 Auto-accept still requires valid field types, allowed values and evidence. Currently the decision is made for the whole result: if any non-null field has `auto_accept: false`, the job and all its populated fields remain `needs_review`, including fields whose own auto-accept option is enabled. If every populated field allows auto-accept and validation succeeds, the job is `extracted` and its stored field values are `accepted`; you do not need to approve that job manually. Null fields do not prevent auto-accept, and an entirely empty result is `unknown`.
 
-JSON formatting repairs always require review, even when all fields allow auto-accept. Unresolved validation errors block approval; failed extraction is not accepted. Alias normalisation alone does not force review or change this policy. Existing manual overrides are preserved during extraction. Dry runs only report these outcomes; they never save accepted values into the library. Use the review GUI to inspect/edit individual findings or preview a bulk approval of valid findings.
+JSON formatting repairs always require review, even when all fields allow auto-accept. Automatic acceptance requires valid output. The manual review rules are described below. Alias normalisation alone does not force review or change this policy. Existing manual overrides are preserved during extraction. Dry runs only report these outcomes; they never save accepted values into the library. Use the review GUI to inspect/edit individual findings or preview a bulk approval of valid findings.
 
 A non-null field is a value/evidence object. For example, a publication-date field may return:
 
@@ -55,7 +57,11 @@ Every item gets at most three calls total, configurable downwards, within its in
 - Type/date/evidence failures can trigger a targeted retry using the bounded original excerpts and validation feedback. Truncation is handled as incomplete extraction, rather than pretending formatting can recover missing facts.
 - Exhaustion marks that item failed or needing review and continues to the next item. Invalid evidence is not committed as a valid field. Original attempts, outputs, prompts and timings remain reviewable.
 
-Ordinary extraction with thinking enabled leaves the thinking region unconstrained; thinking-off generation can use the installed llama.cpp JSON-schema grammar. Each attempt records whether constraints were active. Cancellation/time limits are cooperative: native prompt processing may not stop immediately.
+Configure thinking under **Settings → Local model → Thinking** and click **Save settings** before starting extraction. The worker reads `model.thinking` when it starts, using the same model setting as Ask. The metadata profile controls fields and input limits.
+
+The first attempt uses the schema in the prompt and generates without grammar. Retries can use the installed llama.cpp JSON-schema grammar when thinking is off. Each attempt records whether constraints were active. Native prompt processing may take time to respond to cancellation and time limits.
+
+To compare extraction speed on your machine, run the same seed and profile with thinking on and off. Compare rows per minute, first-attempt validity and evidence quality. If prompt processing is slow, try a lower profile `max_input_tokens` or `max_chars` on the same sample, and check for missed values.
 
 ## 3. Inspect and migrate the working library
 
@@ -86,12 +92,16 @@ Alternatively, rerun extraction over the same sample using `run --manifest data/
 
 ## 5. Queue existing or newly ingested documents
 
-Preview a scoped historical backfill before applying it:
+After adding a field to your existing profile JSON, open **Metadata review → Extraction controls** and choose that profile. Use **Preview queue** to see which fields are eligible per source, **Queue missing fields** to create jobs, then **Run queued batch**. Current values, manual clears and pending work are protected. Each new job stores its selected fields. Jobs already queued keep their saved profile.
+
+Preview a collection backfill, then apply it.
 
 ```text
-python -m local_search.metadata --config local-search.json queue --profile metadata-profile.json --collection papers --all
-python -m local_search.metadata --config local-search.json queue --profile metadata-profile.json --collection papers --all --apply
+python -m local_search.metadata --config local-search.json queue --profile metadata-profile.json --collection papers --all --missing-fields
+python -m local_search.metadata --config local-search.json queue --profile metadata-profile.json --collection papers --all --missing-fields --apply
 ```
+
+Omit `--missing-fields` to queue the full profile. With `--missing-fields`, the preview reflects current eligibility and apply checks it again.
 
 Opt into automatic queueing for an ingestion collection:
 
@@ -100,6 +110,8 @@ python -m local_search.metadata --config local-search.json policy --collection p
 ```
 
 Modes are `off`, `missing` and `changed`. These add lightweight durable jobs in the ingest transaction; they never run a model during ingestion. Rolled-back ingestion leaves no job, unchanged refreshes do not duplicate jobs, and content/identity changes invalidate stale work. Deletion/history and manual corrections are kept separately from current source rows.
+
+The extraction window shows processed and remaining rows for the current batch, average decode tokens per second, rows per minute, and estimated time remaining. Rows per minute and ETA use elapsed processing time after model load. Decode speed is estimated from completed generation attempts. Add `--progress-json` to a CLI dry run or queued batch to receive the same measurements as structured progress events on stderr.
 
 Run the separate worker when convenient:
 
@@ -114,7 +126,7 @@ The desktop, normal CLI and metadata worker share a GGUF ownership lock to avoid
 
 ## Review and database tools
 
-Open the separate review window from the main app's Settings → Metadata review button, run `run-metadata-review.ps1`, or use:
+Open the separate review window from **Metadata review** in the main window toolbar, run `run-metadata-review.ps1`, or use:
 
 ```text
 python -m local_search.metadata --config local-search.json gui
@@ -122,9 +134,9 @@ python -m local_search.metadata --config local-search.json gui
 
 The window starts with `needs_review` findings. Filter by title, collection or profile, and move through pages of 50 findings. Counts show the matching queue and overall states. Select a report, compare its proposed fields with current values/manual overrides, inspect supporting quotes and edit values. Field-level issues appear beside the editor. Lists and date intervals have structured editors; malformed structures can be corrected as raw field JSON or reset to unknown and entered afresh.
 
-Save draft keeps the finding awaiting review and leaves current field values intact. Accept finding validates and atomically promotes the proposal; edited fields become protected manual overrides. Accept and next speeds up individual review. Ctrl+S saves a draft, Ctrl+Enter accepts and advances, and Open original launches the source. Controls are locked during background saves so later edits cannot be overwritten. Evidence, original excerpts, model attempts and the exact extraction prompt remain available. No model is loaded by this review window.
+**Save draft** keeps the proposal awaiting review and leaves current values intact. **Accept and next** treats every displayed field as manually approved, including unchanged suggestions and empty fields. For individual GUI approval, conflicting or missing quotes do not block acceptance. Source identity and field validation still apply, and the original evidence stays in extraction history.
 
-Manual value edits replace inherited evidence quotes by default. Your corrected value does not have to appear in the document. The original extraction/excerpts remain in history, and accepted corrections are labelled manual. Use quote explicitly attaches a quote to a manual correction; that explicitly attached quote still must match the selected excerpt. Dates, field types, enums and source-version checks continue to apply.
+Ctrl+S saves a draft and Ctrl+Enter accepts and advances. **Open original** launches the source. The current-value display can include imported clipper metadata. The review window uses short transactions and needs no model.
 
 ### Reusable alias maps
 
@@ -136,13 +148,13 @@ Extraction asks the model for original source wording, then applies the saved ma
 
 Saving a revised profile defines a new version when it is registered/queued. Existing queued jobs and automatic-ingest policies keep their saved profile; register the revised profile for future work or update the policy explicitly. For existing findings, select rows or all matching filters and use Apply alias map. Choose the saved profile and one/all mapped fields, preview original/preferred values, then save the mappings as manual drafts. This needs no model call and preserves original valid quotes. Approve those drafts separately. Source, field-type, enum and concurrency checks still apply. Changing a map does not silently rewrite accepted values.
 
-For bulk work, Ctrl/Shift-select rows or Select page, then choose Selected findings or All matching filters as the bulk scope. All matching filters includes later pages, not just visible rows. Bulk approve prepares a preview of eligible findings and reasons for skipped findings; confirmation approves that fixed preview set. Invalid or stale findings are skipped, and a finding changed after preview requires a new preview. Original model findings retain evidence validation; existing manual corrections use their override settings.
+For bulk work, Ctrl/Shift-select rows or Select page, then choose Selected findings or All matching filters as the bulk scope. All matching filters includes later pages, not just visible rows. Bulk approve prepares a preview of eligible findings and reasons for skipped findings; confirmation approves that fixed preview set. Invalid or stale findings are skipped, and a finding changed after preview requires a new preview. Bulk preview validates proposed field values and source identity before approval.
 
 Find and replace chooses one metadata field, literal find/replacement text, optional Match case and Match whole value. It changes values and scopes inside that field, including text lists and date/period objects, while leaving evidence quotes and date precision labels out of the search. Numbers and booleans match whole values. Preview shows the before/after values and replacement counts; applying saves manual drafts with inherited quotes cleared. Current accepted values remain intact until you approve those drafts. Invalid target-field replacements are skipped; unrelated existing issues remain flagged for review. Empty find text is refused. Long preview values and large result lists are visibly clipped; the fixed plan still contains every eligible target, up to 50,000 findings. Stop ends at a finding boundary and reports committed, skipped and unprocessed counts.
 
 Extraction controls opens a separate panel in the sidecar. Choose or create a field profile; Edit fields / prompts provides field names/types, field-specific prompts, global instructions, evidence/generated/auto-accept options and scoped lists. Save profile as writes a profile file; it does not migrate or extract anything. Preview migration is read-only; Apply migration explicitly uses the existing backup/migration path.
 
-Use Random dry run with an item count and seed to generate private reports without metadata writes. Preview queue lists candidates; Queue sample explicitly queues them. Run queued batch processes a bounded number of durable jobs using each job's saved profile, with an optional collection filter and Include failed jobs toggle. Reports use new run folders. The panel shows measured throughput, retry counts, auto-extracted counts and an upper-bound estimate after the first completed item; load time is included in that estimate. Open report opens the local report. Stop process terminates the sidecar worker; completed database commits survive and interrupted jobs can resume. Closing the panel or review app checks active work and unsaved profile edits. This panel uses the existing CLI ownership/model locks; close the main app before a managed-library write batch.
+**Random dry run** generates private reports without metadata writes. A queued batch runs up to the chosen limit, with an optional collection filter and **Include failed jobs** toggle. The progress display uses the actual batch size and shows remaining rows, average decode tok/s, rows/min and ETA. The estimated time remaining becomes available after the first row and excludes model loading. **Open report** opens the latest local report. **Stop process** leaves completed commits saved and interrupted jobs resumable. Close the main app before running a managed-library write batch.
 
 The review window can stay open alongside the main app. Saves use short transactions and reject findings changed elsewhere or based on changed/deleted sources. Close review windows before migrations, restores or replacing a working library. The database must already have its metadata migration applied; opening review does not migrate it or start extraction.
 

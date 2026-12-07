@@ -282,6 +282,41 @@ def clipper_connection(path,closed_snapshot=False,scratch=None,network_mode=None
             finally:db.close()
 
 
+def clipper_metadata_mapping(config):
+    """Resolve custom library field names to clipper column names and formats."""
+    mapping = config.get('metadata_map', {})
+    if not isinstance(mapping, dict):
+        raise ValueError('Clipper metadata_map must be an object')
+    resolved = {}
+    for field, spec in mapping.items():
+        if isinstance(spec, str):
+            spec = {'column': spec}
+        if (not isinstance(field, str) or not field.strip() or not isinstance(spec, dict)
+                or set(spec) - {'column', 'format'} or not isinstance(spec.get('column'), str)
+                or not spec['column'].strip() or spec.get('format', 'scalar') not in ('scalar', 'json')):
+            raise ValueError(f'Invalid clipper metadata mapping for {field!r}; expected a column name or column/format object')
+        resolved[field] = (spec['column'], spec.get('format', 'scalar'))
+    return resolved
+
+
+def mapped_clip_metadata(row, mapping):
+    values = {}
+    for field, (column, format_name) in mapping.items():
+        value = row[column]
+        if value is None or isinstance(value, str) and not value.strip():
+            continue
+        if format_name == 'json':
+            try:
+                value = json.loads(value)
+            except (ValueError, TypeError) as error:
+                raise ValueError(f"Clip {row['id']}: column {column!r} must contain valid JSON for {field!r}") from error
+        elif isinstance(value, bytes):
+            raise ValueError(f"Clip {row['id']}: column {column!r} contains a BLOB; use a text or numeric column")
+        if value is not None:
+            values[field] = value
+    return values
+
+
 def discover_clipper(library,config,inventory,on_progress=None,cancel_event=None):
     path=Path(config['path']).expanduser().resolve()
     stage='opening source';columns=None
@@ -292,10 +327,19 @@ def discover_clipper(library,config,inventory,on_progress=None,cancel_event=None
             if not {'id','title','captured_at'}<=columns or not {'content_text','content_html'}&columns:
                 raise ValueError('Unsupported clipper schema; expected clips(id,title,captured_at,content_text/content_html)')
             wanted=['id','title','captured_at','url','canonical_url','content_text','content_html','date_published_norm','date_precision']
-            selection=','.join('"'+c+'"' if c in columns else 'NULL AS "'+c+'"' for c in wanted)
+            mapping = clipper_metadata_mapping(config)
+            mapped_columns = {column for column, _ in mapping.values()}
+            missing = mapped_columns - columns
+            if missing:
+                raise ValueError('Mapped clipper columns do not exist: ' + ', '.join(sorted(missing)))
+            wanted.extend(sorted(mapped_columns - set(wanted)))
+            selection=','.join('"'+c.replace('"','""')+'"' if c in columns else 'NULL AS "'+c+'"' for c in wanted)
             stage='reading clip rows'
             for row in source.execute('SELECT '+selection+' FROM clips ORDER BY id'):
-                check_cancel(cancel_event);inventory.add(dict(row))
+                check_cancel(cancel_event)
+                clip = dict(row)
+                clip['imported_metadata'] = mapped_clip_metadata(clip, mapping)
+                inventory.add(clip)
                 if on_progress:on_progress(path,inventory.count)
     except RefreshCancelled:raise
     except Exception as error:
@@ -347,7 +391,8 @@ def ingest_clipper(library,config,on_progress=None,on_failure=None,inventory=Non
                     [{'text':text,'page':None}] if text else [],byte_hash=sha(text),
                     added_at=date(row['captured_at']),added_basis='clipper_captured_at',
                     published_at=date(row['date_published_norm']),date_precision=row['date_precision'],status=status,
-                    detail={'source_database':str(path),'clip_id':row['id'],'reason':'no stored text; PDF attachments are not implicitly extracted' if not text else None})
+                    detail={'source_database':str(path),'clip_id':row['id'],
+                            'imported_metadata':row.get('imported_metadata', {}),'reason':'no stored text; PDF attachments are not implicitly extracted' if not text else None})
                 stats[status]+=1
                 if status=='skipped' and on_failure:on_failure(collection,str(path)+'#clip='+key,'no stored text; PDF attachments are not implicitly extracted','SKIPPED')
                 progress.processed+=1;progress.emit('Clip processed (commit pending)')

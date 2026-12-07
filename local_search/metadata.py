@@ -10,32 +10,31 @@ import sys
 import threading
 import time
 from pathlib import Path
+from .metadata_progress import ExtractionProgress, emit_progress
 from .metadata_profile import load_profile,validate_profile,profile_hash,instructions,schema_for,parse_and_validate,canonical
 from .metadata_store import inspect,migrate,migrated,register,enqueue,commit_result
+from .metadata_resolver import BACKFILL_SUFFIX, protected_fields
 from .sqlite_paths import connect_readonly,network_path
 
 
 def load_model(config):
-    from .model import GGUF
-    from .inference_lock import InferenceLease
-    lease=InferenceLease();started=time.perf_counter()
-    model=None
+    from .model_session import close_model as close_session, open_model
+    started=time.perf_counter()
+    model, lease, _ = open_model(config['model'])
     try:
-        model=GGUF(**config['model'])
         from .library_management import digest
         model.metadata_model_info={'artifact_sha256':digest(Path(config['model']['path'])),'settings':config['model'],'runtime':model.diagnostics().get('runtime')}
         model.metadata_load_seconds=time.perf_counter()-started
     except BaseException:
-        try:
-            if model is not None:model.close()
-        finally:lease.close()
+        close_session(model, lease)
         raise
-    model.metadata_lease=lease;return model
+    model.metadata_lease=lease
+    return model
 
 
 def close_model(model):
-    try:model.close()
-    finally:model.metadata_lease.close()
+    from .model_session import close_model as close_session
+    close_session(model, model.metadata_lease)
 
 
 def model_key(model):
@@ -83,6 +82,24 @@ def select_sample(db,n=None,seed=None,collections=(),folders=(),deduplicate=True
     seed=random.SystemRandom().randrange(2**63) if seed is None else seed
     selected=random.Random(seed).sample(population,min(n,len(population))) if n is not None else population
     return {'seed':seed,'eligible_count':len(population),'requested_count':n,'sampling':'document' if deduplicate else 'source','selected':selected}
+
+
+def missing_field_selection(db, args, profile):
+    selection = select_sample(db, None, args.seed, args.collection, args.folder, False)
+    eligible_items = []
+    for item in selection['selected']:
+        blocked = protected_fields(db, item['source_id'])
+        fields = [field['name'] for field in profile['fields'] if field['name'] not in blocked]
+        if fields:
+            eligible_items.append({**item, 'fields': fields})
+    limit = None if args.all else args.random_items
+    if limit is not None and limit < 1:
+        raise ValueError('random-items must be a positive integer')
+    selected = eligible_items if limit is None else random.Random(selection['seed']).sample(
+        eligible_items, min(limit, len(eligible_items)))
+    return {**selection, 'requested_count': limit, 'eligible_count': len(eligible_items),
+            'skipped_sources': len(selection['selected']) - len(eligible_items),
+            'field_count': sum(len(item['fields']) for item in selected), 'selected': selected}
 
 
 def read_source(path,ident):
@@ -143,7 +160,10 @@ def extract(source,model,profile):
                 if kind=='format_repair' and type(thinking) is bool:model.thinking=False
                 try:
                     record['thinking']=getattr(model,'thinking',None)
-                    response=model.complete_json(prompt,schema_for(profile)) if hasattr(model,'complete_json') else model.complete(prompt)
+                    if attempt > 0 and hasattr(model,'complete_json'):
+                        response=model.complete_json(prompt,schema_for(profile))
+                    else:
+                        response=model.complete(prompt)
                 finally:
                     if type(thinking) is bool:model.thinking=thinking
                 raw=response['choices'][0]['text'];candidate=raw.rsplit('</think>',1)[-1].strip()
@@ -208,7 +228,7 @@ def write_summary(directory,manifest,summaries):
     (directory/'report.html').write_text('\n'.join(parts+['</ul>']),'utf-8')
 
 
-def run_sample(path,model,profile,directory,selection,dry_run=True,library=None,force=False):
+def run_sample(path,model,profile,directory,selection,dry_run=True,library=None,force=False,progress=None):
     directory=Path(directory)
     if directory.exists() and any(directory.iterdir()):raise ValueError('Choose a new empty output directory to preserve prior reports')
     directory.mkdir(parents=True,exist_ok=True)
@@ -218,6 +238,9 @@ def run_sample(path,model,profile,directory,selection,dry_run=True,library=None,
     if not dry_run:
         if library is None or not migrated(library.db):raise ValueError('Migrate the library before a write run')
         with library.db:key=register(library.db,profile)
+    if progress is None:
+        progress=ExtractionProgress(len(selection['selected']), None)
+        progress.start()
     for index,selected in enumerate(selection['selected'],1):
         try:
             source=read_source(path,selected['source_id'])
@@ -225,19 +248,22 @@ def run_sample(path,model,profile,directory,selection,dry_run=True,library=None,
             if selected.get('source_uuid') is not None and source['source_uuid']!=selected['source_uuid']:raise ValueError('Sample source identity changed; rerun selection')
         except ValueError as error:
             result={'source':dict(selected,title='Source '+str(selected['source_id']),total_chars=0),'status':'stale','attempts':[],'issues':[str(error)]}
-            summaries.append(write_item(directory,index,result,profile,dry_run));write_summary(directory,manifest,summaries);continue
+            summaries.append(write_item(directory,index,result,profile,dry_run));write_summary(directory,manifest,summaries);progress.row(result);continue
         job=None
         if library is not None and not dry_run:
             with library.db:
                 job_id=enqueue(library.db,source['source_id'],key,force)
                 job=dict(library.db.execute('SELECT * FROM metadata_jobs WHERE id=?',(job_id,)).fetchone())
-                if job['status'] not in ('pending','failed','running') and job.get('model_hash')==model_key(model):continue
+                if job['status'] not in ('pending','failed','running') and job.get('model_hash')==model_key(model):
+                    progress.row()
+                    continue
                 job['model_hash']=model_key(model)
                 library.db.execute("UPDATE metadata_jobs SET status='running',model_hash=?,updated_at=? WHERE id=?",(job['model_hash'],time.time(),job_id))
         result=extract(source,model,profile)
         if job:result['status']=commit_result(library,job,result,profile)
         summaries.append(write_item(directory,index,result,profile,dry_run));write_summary(directory,manifest,summaries)
         print('Source '+str(source['source_id'])+': '+result['status']+' ('+str(len(result['attempts']))+' attempts)',file=sys.stderr,flush=True)
+        progress.row(result)
     return {'dry_run':dry_run,'items':len(summaries),'report':str(directory/'report.html'),'results':summaries}
 
 
@@ -280,7 +306,7 @@ def apply_report(library,directory,apply=False,accept_reviewed=False,force=False
 
 
 def main(argv=None):
-    from .__main__ import configuration
+    from .configuration import configuration
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--config',default='local-search.json')
     sub=parser.add_subparsers(dest='command',required=True)
     sub.add_parser('inspect')
@@ -289,10 +315,13 @@ def main(argv=None):
     profile_parser=sub.add_parser('profile');profile_parser.add_argument('--profile')
     run=sub.add_parser('run');run.add_argument('--profile');run.add_argument('--dry-run',action='store_true');run.add_argument('--random-items',type=int,default=20);run.add_argument('--all',action='store_true');run.add_argument('--seed',type=int);run.add_argument('--collection',action='append',default=[]);run.add_argument('--folder',action='append',default=[]);run.add_argument('--source-sampling',action='store_true');run.add_argument('--manifest');run.add_argument('--output-dir',required=True);run.add_argument('--force',action='store_true')
     queue=sub.add_parser('queue');queue.add_argument('--profile');queue.add_argument('--random-items',type=int,default=20);queue.add_argument('--all',action='store_true');queue.add_argument('--seed',type=int);queue.add_argument('--collection',action='append',default=[]);queue.add_argument('--folder',action='append',default=[]);queue.add_argument('--apply',action='store_true')
+    queue.add_argument('--missing-fields',action='store_true')
     policy=sub.add_parser('policy');policy.add_argument('--collection',required=True);policy.add_argument('--profile');policy.add_argument('--mode',choices=('off','missing','changed'),required=True)
     jobs=sub.add_parser('jobs');jobs.add_argument('--status');jobs.add_argument('--limit',type=int,default=50)
     review=sub.add_parser('review');review.add_argument('--job',required=True);review.add_argument('--accept',action='store_true')
     work=sub.add_parser('work');work.add_argument('--collection',action='append',default=[]);work.add_argument('--limit',type=int,default=20);work.add_argument('--retry-failed',action='store_true');work.add_argument('--output-dir',required=True)
+    run.add_argument('--progress-json',action='store_true')
+    work.add_argument('--progress-json',action='store_true')
     values=sub.add_parser('values');values.add_argument('--source-id',type=int,required=True)
     override=sub.add_parser('set-field');override.add_argument('--source-id',type=int,required=True);override.add_argument('--profile');override.add_argument('--field',required=True);override.add_argument('--value-json',required=True)
     sub.add_parser('validate')
@@ -337,7 +366,8 @@ def main(argv=None):
         print(json.dumps(result,indent=2));return
     if args.command=='queue' and not args.apply:
         db=connect_readonly(path);db.row_factory=sqlite3.Row
-        try:result=select_sample(db,None if args.all else args.random_items,args.seed,args.collection,args.folder)
+        try:
+            result=missing_field_selection(db,args,load_profile(args.profile)) if args.missing_fields else select_sample(db,None if args.all else args.random_items,args.seed,args.collection,args.folder)
         finally:db.close()
         result['applied']=False;print(json.dumps(result,indent=2));return
     if args.command=='run' and args.dry_run:
@@ -349,8 +379,11 @@ def main(argv=None):
                 if manifest['profile_hash']!=profile_hash(profile):raise ValueError('Sample profile changed; rerun preview')
             else:selection=select_sample(db,None if args.all else args.random_items,args.seed,args.collection,args.folder,not args.source_sampling)
         finally:db.close()
+        progress=ExtractionProgress(len(selection['selected']), emit_progress if args.progress_json else None)
         model=load_model(config) if selection['selected'] else None
-        try:result=run_sample(path,model,profile,args.output_dir,selection)
+        try:
+            progress.start()
+            result=run_sample(path,model,profile,args.output_dir,selection,progress=progress)
         finally:
             if model is not None:close_model(model)
         print(json.dumps(result,ensure_ascii=False,indent=2));return
@@ -371,11 +404,22 @@ def main(argv=None):
                         library.db.execute('INSERT INTO metadata_policies VALUES(?,?,?) ON CONFLICT(collection) DO UPDATE SET profile_hash=excluded.profile_hash,mode=excluded.mode',(args.collection,key,args.mode))
                 result={'collection':args.collection,'mode':args.mode}
             elif args.command=='queue':
-                profile=load_profile(args.profile);selection=select_sample(library.db,None if args.all else args.random_items,args.seed,args.collection,args.folder)
+                profile=load_profile(args.profile)
                 with library.db:
-                    key=register(library.db,profile)
-                    jobs=[enqueue(library.db,item['source_id'],key) for item in selection['selected']]
-                result={'queued_or_existing':len(jobs),'job_ids':jobs,'profile_hash':key,'seed':selection['seed']}
+                    if args.missing_fields:
+                        library.db.execute('BEGIN IMMEDIATE')
+                        selection=missing_field_selection(library.db,args,profile)
+                        jobs=[]
+                        for item in selection['selected']:
+                            fields=[field for field in profile['fields'] if field['name'] in item['fields']]
+                            subset={**profile,'name':profile['name']+BACKFILL_SUFFIX,'fields':fields}
+                            jobs.append(enqueue(library.db,item['source_id'],register(library.db,subset)))
+                        result={**selection,'queued_or_existing':len(jobs),'job_ids':jobs}
+                    else:
+                        selection=select_sample(library.db,None if args.all else args.random_items,args.seed,args.collection,args.folder)
+                        key=register(library.db,profile)
+                        jobs=[enqueue(library.db,item['source_id'],key) for item in selection['selected']]
+                        result={'queued_or_existing':len(jobs),'job_ids':jobs,'profile_hash':key,'seed':selection['seed']}
             elif args.command in ('values','set-field'):
                 from .metadata_store import current_source
                 source=current_source(library.db,args.source_id)
@@ -436,20 +480,24 @@ def run_queued(library,config,args):
     if collections:
         where+=' AND source_uuid IN (SELECT source_uuid FROM sources WHERE collection IN ('+','.join('?' for _ in collections)+'))';params.extend(collections)
     jobs=[dict(r) for r in library.db.execute('SELECT * FROM metadata_jobs WHERE '+where+' ORDER BY created_at LIMIT ?',params+[args.limit])]
+    progress=ExtractionProgress(len(jobs), emit_progress if getattr(args,'progress_json',False) else None)
     if not jobs:return {'items':0}
     directory=Path(args.output_dir)
     if directory.exists() and any(directory.iterdir()):raise ValueError('Choose a new empty output directory to preserve prior reports')
     directory.mkdir(parents=True,exist_ok=True);model=load_model(config);summaries=[]
     try:
+        progress.start()
         for index,job in enumerate(jobs,1):
             profile=validate_profile(json.loads(library.db.execute('SELECT definition FROM metadata_profiles WHERE hash=?',(job['profile_hash'],)).fetchone()[0]))
             if profile_hash(profile)!=job['profile_hash']:
                 with library.db:library.db.execute("UPDATE metadata_jobs SET status='failed',issues=?,updated_at=? WHERE id=?",(canonical(['Prompt engine changed; register the updated profile and requeue explicitly']),time.time(),job['id']))
+                progress.row()
                 continue
             from .metadata_store import current_source
             current=current_source(library.db,job['source_id'])
             if not current or current['source_uuid']!=job['source_uuid'] or current['text_hash']!=job['content_hash']:
                 with library.db:library.db.execute("UPDATE metadata_jobs SET status='stale',updated_at=? WHERE id=?",(time.time(),job['id']))
+                progress.row()
                 continue
             with library.db:library.db.execute("UPDATE metadata_jobs SET status='running',updated_at=? WHERE id=?",(time.time(),job['id']))
             job['model_hash']=model_key(model)
@@ -457,6 +505,7 @@ def run_queued(library,config,args):
             source=read_source(library.path,job['source_id']);result=extract(source,model,profile)
             result['status']=commit_result(library,job,result,profile);summaries.append(write_item(directory,index,result,profile,False))
             print('Source '+str(job['source_id'])+': '+result['status']+' ('+str(len(result['attempts']))+' attempts)',file=sys.stderr,flush=True)
+            progress.row(result)
     finally:close_model(model)
     write_summary(directory,{'dry_run':False,'selected':[{'source_id':job['source_id']} for job in jobs]},summaries)
     return {'items':len(summaries),'report':str(directory/'report.html'),'results':summaries}

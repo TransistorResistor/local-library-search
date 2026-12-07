@@ -1,4 +1,4 @@
-# New question, search, viewer and library controls
+# Desktop controls
 
 ## Search and conversation
 
@@ -14,19 +14,23 @@ Settings are now an explicit draft: Save settings applies them. Search, Ask and 
 
 Search results persistently identify question-ranked results, keyword fallback or newest-first bypass, with candidate counts and any matches outside a bounded pool. Diagnostic/status reports open in their own details window instead of replacing the source reader.
 
-Details opens the tucked-away activity, thinking and timing views. Select Current turn or an earlier turn to inspect tool calls, rejections and generated responses.
+**Details** opens Activity, Thinking and Timing. The Ask view shows elapsed time and the model round, with estimated decode tok/s after a generation completes. Select Current turn or an earlier turn to inspect tool calls, rejections and generated responses.
 
 Follow-ups receive bounded conversation history and up to eight cited excerpts from the preceding answer, within a budget of 4,000 tokens or a quarter of the model context, whichever is smaller. Only excerpts still visible to the model at completion are eligible. Sources, indexed content and excerpt locations are checked again against the current library before reuse; changed or removed evidence is dropped. Retained excerpts survive checkpoints, but may be evicted under context pressure. These excerpts can support citations directly; older assistant text alone cannot. Unchanged passages do not establish that newer contradictory documents are absent: the model can still search for updates. Oversized excerpts are omitted rather than silently shortened.
 
+The Timing tab breaks down the click-to-answer total into model loading, prompt preparation and inference, tool work, and GUI delivery and rendering. Decode tok/s is estimated from generated tokens after the first output. Thinking and action JSON count toward generated tokens. The latest Ask trace is saved as `last-gui-search.json` beside the working library and can contain private excerpts.
+
+## Ask JSON settings
+
+**Settings → Preferences → Advanced preferences** has two Ask JSON controls. **Use non-thinking JSON for the first Ask response** constrains only the first model response of each submitted question (including follow-ups) to the supported action schema. It may select a search, another tool or an answer. All later normal responses resume the configured Thinking setting.
+
+**Repair invalid Ask JSON** allows one additional formatting call at most per submitted question. These calls temporarily disable thinking, constrain JSON and receive only the candidate action, schema and formatting error, without the original question, retrieved documents or earlier reasoning. They are instructed to preserve the intended action and answer rather than answer the question again; exact preservation cannot be proven for malformed input. Repaired returns still pass the ordinary tool, citation, coverage, finalisation and steering checks. Invalid citation IDs or unresolved evidence needs use normal model retries instead of formatting repair. Output cutoffs and cancellation are not treated as repairable complete answers. Repair attempts, original/repaired text, constraint status and timings are recorded in Details; the extra calls count in generation timing. Failed repairs remain rejected, and normal attempts retain the existing round limit.
+
+The configuration keys are `agent_options.first_turn_json` and `agent_options.repair_invalid_json`, defaulting to false and true respectively. The CLI Ask command honours the same settings. The metadata worker has its own generation and repair flow. [Metadata workflow](METADATA_WORKFLOW.md#json-errors-and-recovery)
+
 ## Steering an active question
 
-Settings → Preferences offers two independent, opt-in Ask JSON controls. **Use non-thinking JSON for the first Ask response** constrains only the first model response of each submitted question (including follow-ups) to the supported action schema. It may select a search, another tool or an answer. All later normal responses resume the configured Thinking setting.
-
-**Repair invalid Ask JSON** allows at most two additional formatting calls per submitted question. These calls temporarily disable thinking, constrain JSON and receive only the candidate action, schema and formatting error, without the original question, retrieved documents or earlier reasoning. They are instructed to preserve the intended action and answer rather than answer the question again; exact preservation cannot be proven for malformed input. Repaired returns still pass the ordinary tool, citation, coverage, finalisation and steering checks. Invalid citation IDs or unresolved evidence needs use normal model retries instead of formatting repair. Output cutoffs and cancellation are not treated as repairable complete answers. Repair attempts, original/repaired text, constraint status and timings are recorded in Details; the extra calls count in generation timing. Failed repairs remain rejected, and normal attempts retain the existing round limit.
-
-The configuration keys are `agent_options.first_turn_json` and `agent_options.repair_invalid_json`, both false by default. The CLI Ask command honours the same settings. Metadata extraction is unchanged by these options.
-
-While Ask local model is running, enter a correction in the instruction box and click Queue instruction. Activity shows queued/applied status, and the question trace records the text, queue timestamp and applied round.
+While Ask is running, type an instruction in the composer and select **Guide** or press Ctrl+Enter. Activity shows queued/applied status, and the question trace records the text, queue timestamp and applied round.
 
 Instructions join the next model request and persist through notebook checkpoints. They do not interrupt the generation currently running. A final answer is held back if an instruction arrived during its generation. At most two extra responses are allowed to handle such a late correction; if that allowance or the context limit is exhausted, the question is reported incomplete with its steering history retained. No accepted queued instruction is silently discarded. Instructions are scoped to one question, with a maximum of 12 instructions / 8,000 characters. After completion, start another question.
 
@@ -34,9 +38,9 @@ Details → Thinking shows tagged/implicit model thinking separately from tool a
 
 ## Keyword search with a relevance question
 
-Configure and enable the CrossEncoder in Settings → Reranker. Enter keywords/FTS5 in the main search field and a natural-language question in Rank search results for question, then Search library. FTS5 selects candidates; the reranker scores their exact text against the separate question. This does not load the GGUF or generate an answer.
+Configure and enable the CrossEncoder in Settings → Reranker. Enter keywords/FTS5 in the main search field and a natural-language question in **Search options → Rank for question**, then select **Search library**. FTS5 selects candidates; the reranker scores their exact text against the separate question. This does not load the GGUF or generate an answer.
 
-Clear the relevance question for ordinary manual FTS5. Newest-first bypasses reranking. Results explicitly identify a bounded shortlist; More results pages that frozen pool without scoring it again. A new search rebuilds the pool. Existing candidate count, top-k, batch size, device, timeout and lexical-fallback settings apply. A separate question cannot recover material omitted by the FTS candidate query.
+Clear the relevance question for ordinary manual FTS5. Newest-first bypasses reranking. Results explicitly identify a bounded shortlist; **Load more results** appends results from that frozen pool without scoring it again. A new search rebuilds the pool. Existing candidate count, top-k, batch size, device, timeout and lexical-fallback settings apply. A separate question cannot recover material omitted by the FTS candidate query.
 
 Command line:
 

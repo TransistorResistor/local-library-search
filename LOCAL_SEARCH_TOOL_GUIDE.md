@@ -190,11 +190,15 @@ IDs above are illustrative, not IDs to copy into a real answer. State source ref
 
 ## Recover from a rejection
 
+Agent search queries, compiled expressions, title queries and explicit reranking queries have a 2,048-character cap. A search or context batch can contain up to four requests. A successful retrieval repeated with the same effective arguments returns the prior evidence ID and can restore earlier evidence to context. If three consecutive rounds repeat calls without executing a new retrieval, the next available round requests an answer. For relative dates, use the UTC date supplied by the host.
+
 Read `result.error`, change the specific invalid field, and retry only if still within budget. Repeating the same invalid action is not useful progress.
 
 | Rejection | Response |
 |---|---|
 | Raw query mixed with structured fields | Choose one representation and remove the other |
+| Duplicate retrieval | Use the earlier evidence, choose different arguments, or finish the answer |
+| Query length exceeded | Use a shorter expression or divide the terms into independent requests |
 | Invalid FTS syntax | Correct the advanced expression or explicitly switch to literal fields |
 | Invalid citation | Use `locations.source_id` or `sources[].id` from current evidence |
 | Coverage references not delivered | Use only earlier host evidence IDs; never the pending call's future ID |

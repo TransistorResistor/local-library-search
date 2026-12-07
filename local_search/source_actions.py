@@ -1,14 +1,13 @@
 """User-configurable actions for PDF and web citations."""
 import importlib.util
-import json
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
 
-from .metadata_store import migrated
+from .metadata_resolver import plain_value, resolve_metadata
 
 
 @dataclass(frozen=True)
@@ -19,6 +18,8 @@ class SourceContext:
     metadata: dict
     path: Path | None = None
     url: str | None = None
+    metadata_values: dict = field(default_factory=dict)
+    metadata_origins: dict = field(default_factory=dict)
 
     @property
     def share_label(self):
@@ -74,6 +75,7 @@ def source_context(source, database=None):
         kind, web_url = "pdf", None
 
     metadata = {key: value for key, value in source.items() if key != "page"}
+    fields = {}
     if database and Path(database).is_file():
         uri = Path(database).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
@@ -86,18 +88,9 @@ def source_context(source, database=None):
             ).fetchone()
             if row:
                 metadata.update(dict(row))
-                if migrated(db):
-                    values = db.execute(
-                        """SELECT field,value FROM metadata_values
-                           WHERE source_uuid=? AND content_hash=?
-                           AND status IN ('accepted','extracted')""",
-                        (row["source_uuid"], row["text_hash"]),
-                    )
-                    metadata.update((field, json.loads(value)) for field, value in values)
-                    overrides = db.execute(
-                        "SELECT field,value FROM metadata_overrides WHERE source_uuid=?",
-                        (row["source_uuid"],),
-                    )
-                    metadata.update((field, json.loads(value)) for field, value in overrides)
+                fields = resolve_metadata(db, row)
+                metadata.update((name, item['value']) for name, item in fields.items())
     return SourceContext(metadata.get("title") or source["title"], kind,
-                         source.get("page"), metadata, path, web_url)
+                         source.get("page"), metadata, path, web_url,
+                         {name: plain_value(item) for name, item in fields.items()},
+                         {name: item['origin'] for name, item in fields.items()})

@@ -11,6 +11,7 @@ from .library_guard import LibraryGuard
 from .sqlite_paths import connect_readonly,readonly_uri
 from .metadata_profile import canonical,validate_profile,parse_and_validate
 from .metadata_store import inspect,current_source,commit_result
+from .metadata_resolver import resolve_metadata
 
 
 @contextmanager
@@ -52,16 +53,22 @@ def _fetch(db,ident):
     job=dict(row);profile=db.execute('SELECT definition,prompt FROM metadata_profiles WHERE hash=?',(job['profile_hash'],)).fetchone()
     overrides={r['field']:json.loads(r['value']) for r in db.execute('SELECT field,value FROM metadata_overrides WHERE source_uuid=?',(job['source_uuid'],))}
     values={r['field']:{**dict(r),'value':json.loads(r['value'])} for r in db.execute('SELECT * FROM metadata_values WHERE source_uuid=?',(job['source_uuid'],))}
-    token=hashlib.sha256(canonical({'job':job,'overrides':overrides,'current_values':values}).encode()).hexdigest()
     current=current_source(db,job['source_id'])
-    source=db.execute('SELECT title,locator FROM sources WHERE source_uuid=?',(job['source_uuid'],)).fetchone()
+    source=db.execute('SELECT s.*,d.text_hash FROM sources s LEFT JOIN documents d ON d.id=s.doc_id WHERE s.source_uuid=?',(job['source_uuid'],)).fetchone()
+    effective=resolve_metadata(db,source) if source else {}
+    for field, item in effective.items():
+        if item['origin']=='imported':
+            values[field]={**item,'value':{'value':item['value'],'evidence':[]}}
+        else:
+            values[field]={**values.get(field,{}),**item}
+    token=hashlib.sha256(canonical({'job':job,'overrides':overrides,'current_values':values}).encode()).hexdigest()
     latest=db.execute('SELECT result FROM metadata_runs WHERE job_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1',(ident,)).fetchone()
     manual_fields=json.loads(latest[0]).get('review_manual_fields',[]) if latest else []
     return {'job':job,'profile':validate_profile(json.loads(profile[0])),'prompt':profile[1],'metadata':json.loads(job['result']) if job['result'] else None,
             'excerpts':json.loads(job['evidence'] or '[]'),'issues':json.loads(job['issues']),'overrides':overrides,'review_token':token,
             'manual_fields':manual_fields,'preserve_evidence_fields':json.loads(latest[0]).get('review_preserve_evidence_fields',[]) if latest else [],
             'alias_changes':json.loads(latest[0]).get('alias_changes',[]) if latest else [],
-            'current_values':values,'title':source[0] if source else 'Removed source','locator':source[1] if source else None,
+            'current_values':values,'title':source['title'] if source else 'Removed source','locator':source['locator'] if source else None,
             'stale':not current or current['source_uuid']!=job['source_uuid'] or current['text_hash']!=job['content_hash']}
 
 

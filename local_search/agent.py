@@ -8,8 +8,25 @@ import copy
 from datetime import datetime, timezone
 from .policy import MODES,GUIDANCE as COMPLETION_GUIDANCE,coverage_update,source_ids,RetrievalProgress
 from .query import normalise_search
+from .retrieval_history import RetrievalHistory
 from .evidence import compact,leaves
 
+
+
+MAX_AGENT_QUERY_CHARS = 2048
+
+
+def bounded_query(value):
+    if isinstance(value, str) and len(value) > MAX_AGENT_QUERY_CHARS:
+        raise ValueError(f"Tool queries may contain at most {MAX_AGENT_QUERY_CHARS} characters. Shorten the query.")
+
+
+def agent_search_args(args):
+    bounded_query(args.get('query'))
+    bounded_query(args.get('relevance_query'))
+    normalised = normalise_search(dict(args, exact_count=args.get('exact_count', False)))
+    bounded_query(normalised['query'])
+    return normalised
 
 
 def packed(value):return json.dumps(value,ensure_ascii=False,separators=(',',':'))
@@ -88,6 +105,7 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
     coverage=[];retrieval=RetrievalProgress();policy_events=[];finalising=False;instructions=[];steering_retry=False
     visible=set();prior_pool={};repairs=0
     note_cache={};compact_cache={}
+    call_history = RetrievalHistory()
     from .action_format import action_schema,constrained,parse_format,repair_messages
     for result in carried or []:
         serial+=1;seen[serial]=result;prior_pool[serial]=result;entry={'evidence_id':serial,'tool':'previous_turn','result':result};trace.append(dict(entry,round=0,status='revalidated'))
@@ -138,26 +156,36 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
         payload={'recent_results':views,'saved_evidence':sorted(saved),'notebook':notebook(saved),'evicted_results':evictions,
                  'allowed_citation_ids':sorted(allowed)}
         if prior_pool:payload['previous_turn_evidence']=sorted(prior_pool)
+        if call_history.streak >= 2:
+            payload['duplicate_warning'] = 'Repeated identical calls are making no progress. Change retrieval strategy or answer.'
+        if finalising:
+            payload['instruction'] = 'FINALISE NOW: only answer is allowed. Use visible evidence and disclose remaining gaps.'
         if instructions:payload['user_steering']=[i['text'] for i in instructions]
         if effort!='legacy':
             payload.update(coverage=checklist,coverage_evidence=sorted(pinned),unproductive_retrievals=retrieval.stalled)
             payload['instruction']='FINALISE NOW: only answer is allowed. Use visible evidence, disclose unknowns and unresolved needs.' if finalising else 'Address the next material evidence gap, or answer if ready.'
             if retrieval.stalled>=3:payload['stall_warning']='Recent retrieval added no new excerpts. Answer if ready; otherwise target a concrete gap with a different strategy. Do not treat repeated/empty results as proof of absence.'
         return [{'role':'system','content':system_prompt}]+conversation+[{'role':'user','content':question},{'role':'user','content':packed(payload)}]
+    def retrieve(tool, callback, args):
+        return call_history.execute(tool, callback, args, serial + 1, searcher)
+
     for step in range(max_rounds+(2 if steering is not None else 0)):
         if step>=max_rounds and not steering_retry:break
         steering_retry=False
         finalising=effort!='legacy' and step>=max_rounds-1
+        call_history.begin_round()
         if steering is not None:
             applied=steering.apply(step+1);instructions.extend(applied)
             if applied:
-                coverage=[];retrieval.stalled=0
+                coverage=[];retrieval.stalled=0;call_history.streak=0
                 if searcher is not None:searcher.question=(base_relevance+'\nUser instructions:\n'+'\n'.join(i['text'] for i in instructions))[-8000:]
                 for item in applied:
                     trace.append({'round':step+1,'tool':'steering','status':'applied','instruction':item})
                     if on_event:on_event({'type':'steering','status':'applied',**item})
         if getattr(model,'cancel_event',None) is not None and model.cancel_event.is_set():
             return finish(status='cancelled',answer=None,trace=trace,context_checks=checks)
+        forced_final = call_history.streak >= 3
+        finalising = finalising or forced_final
         prompt=messages();prompt_count=model.count(prompt)
         while prompt_count+model.output>model.context and conversation:
             removed=min(2,len(conversation));del conversation[:removed];history_trimmed+=removed;prompt=messages();prompt_count=model.count(prompt)
@@ -177,7 +205,7 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
         if on_event:on_event({'type':'round','round':step+1,'thinking':False if first_turn_json and step==0 else getattr(model,'thinking',False)})
         if on_event:on_event({'type':'activity','phase':'thinking'})
         if finalising:
-            policy_events.append({'round':step+1,'reason':'reserved_final_response'})
+            policy_events.append({'round':step+1,'reason':'duplicate_stall' if forced_final else 'reserved_final_response'})
             if on_event:on_event({'type':'phase','text':'Finalising answer from retrieved evidence'})
         model_started=time.perf_counter()
         use_grammar=first_turn_json and step==0
@@ -251,11 +279,11 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
                     raise ValueError('Provide coverage for requested parts; mark remaining needs unresolved with honest gaps before answering')
                 if effort!='legacy' and any(item['status']=='supported' for item in coverage) and not citations:
                     raise ValueError('Cite the retrieved source IDs supporting the answered needs')
-                incomplete=effort!='legacy' and (not coverage or bool(gaps) or any(item['status']!='supported' for item in coverage))
+                incomplete=forced_final or effort!='legacy' and (not coverage or bool(gaps) or any(item['status']!='supported' for item in coverage))
                 if incomplete:
                     gaps=list(dict.fromkeys(gaps+[item['need'] for item in coverage if item['status']!='supported']))
                     if not coverage:gaps.append('Requested-part coverage was not recorded; this answer may be incomplete.')
-                reason='budget_exhausted' if finalising else 'answered_with_gaps' if incomplete else 'evidence_complete' if effort!='legacy' else 'model_answer'
+                reason='duplicate_stall' if forced_final else 'budget_exhausted' if finalising else 'answered_with_gaps' if incomplete else 'evidence_complete' if effort!='legacy' else 'model_answer'
                 if steering is not None and not steering.finalise():
                     trace.append({'round':step+1,'tool':'answer','status':'superseded','reason':'queued_steering','submitted_action':submitted})
                     steering_retry=True
@@ -267,9 +295,8 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
             tool_started=time.perf_counter()
             stage='tool'
             if name=='search':
-                action.setdefault('exact_count',False)
-                action=normalise_search(action)
-                result=searcher.search(**action) if searcher is not None else library.search(**action)
+                action=agent_search_args(action)
+                result=retrieve('search', searcher.search if searcher is not None else library.search, action)
             elif name in ('search_many','context_many'):
                 field='queries' if name=='search_many' else 'requests'
                 requests=action.get(field)
@@ -281,17 +308,18 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
                         return finish(status='cancelled',answer=None,trace=trace,context_checks=checks)
                     try:
                         if name=='search_many':
-                            args=normalise_search(dict(args,exact_count=args.get('exact_count',False)))
-                            child=searcher.search(**args) if searcher is not None else library.search(**args)
-                        else:child=library.context(**args)
+                            args=agent_search_args(args)
+                            child=retrieve('search', searcher.search if searcher is not None else library.search, args)
+                        else:child=retrieve('context', library.context, args)
                     except (ValueError,TypeError,KeyError,OverflowError,__import__('sqlite3').Error) as error:
                         child={'error':str(error)}
                     result['batch'].append({'request_index':index,'result':child})
             elif name=='catalog':
-                entries=library.catalog(**action);offset=int(action.get('offset',0))
+                bounded_query(action.get('title_query'))
+                entries=retrieve('catalog', library.catalog, action);offset=int(action.get('offset',0))
                 result={'results':[dict(row,source_id=row['id']) for row in entries],'offset':offset,'next_offset':offset+len(entries) if entries else None}
-            elif name=='context':result=library.context(**action)
-            elif name=='document':result=library.read(**action)
+            elif name=='context':result=retrieve('context', library.context, action)
+            elif name=='document':result=retrieve('document', library.read, action)
             elif name=='save_note':
                 ident=int(action['evidence_id'])
                 if ident not in exposed:raise ValueError('Evidence_id has not been delivered')
@@ -367,6 +395,17 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
             if retrieval.stalled==3:
                 policy_events.append({'round':step+1,'reason':'retrieval_stall','consecutive_unproductive':retrieval.stalled})
                 if on_event:on_event({'type':'phase','text':'Repeated retrieval added no new evidence; reviewing remaining gaps'})
+        if not forced_final:
+            call_history.finish_round()
+        if call_history.duplicates:
+            restored = []
+            retained = {item['evidence_id'] for item in recent} | set(notes) | set(prior_pool)
+            for ident in dict.fromkeys(call_history.duplicates):
+                if ident not in retained:
+                    recent.append({'evidence_id':ident, 'tool':'restored', 'result':seen[ident]})
+                    restored.append(ident)
+            trace[-1] = dict(trace[-1], duplicate_evidence=call_history.duplicates,
+                             restored_evidence=restored, duplicate_streak=call_history.streak)
         # Trace-only diagnostics preserve the existing model feedback/context budget.
         trace[-1]=dict(trace[-1],round=step+1,status='rejected' if rejection else 'completed',
                        notebook=notebook(),tool_seconds=elapsed if tool_started is not None else 0.0)

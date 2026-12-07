@@ -190,13 +190,19 @@ class Library:
         if collection:clauses.append('s.collection=?');params.append(collection)
         return ' AND '.join(clauses),params
 
-    def search(self,query=None,limit=5,offset=0,date_field='added_at',after=None,before=None,collection=None,sort='relevance',exact_count=True,input_mode='advanced',**structured):
+    def search(self,query=None,limit=5,offset=0,date_field='added_at',after=None,before=None,collection=None,sort='relevance',exact_count=True,input_mode='advanced',*,source_kind=None,**structured):
         started=time.perf_counter()
         query=compile_query(query,input_mode,**structured)
         if collection is not None and not isinstance(collection,str):raise ValueError('collection must be a string')
         if sort not in ('relevance','newest'):raise ValueError('sort must be relevance or newest')
         limit=max(1,min(20,int(limit)));offset=max(0,int(offset))
         where,params=self.date_filter(date_field,after,before,collection)
+        if source_kind not in (None,'pdf','webclip'):
+            raise ValueError('Unknown source type')
+        if source_kind == 'webclip':
+            where += " AND s.added_basis='clipper_captured_at'"
+        elif source_kind == 'pdf':
+            where += " AND s.added_basis IS NOT 'clipper_captured_at' AND lower(s.locator) LIKE '%.pdf'"
         base=f'''FROM passage_fts JOIN passages p ON p.id=passage_fts.rowid
         WHERE passage_fts MATCH ? AND EXISTS(SELECT 1 FROM locations l JOIN sources s ON s.doc_id=l.doc_id
         WHERE l.passage_id=p.id AND {where})'''

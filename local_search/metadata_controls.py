@@ -12,6 +12,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from tkinter.scrolledtext import ScrolledText
+from .metadata_progress import PREFIX, format_progress
 from .metadata_profile import load_profile,validate_profile,TYPES
 
 
@@ -27,6 +28,7 @@ def command(config,operation,profile=None,n=20,seed=1,output=None,collection='')
     args+=['run' if operation=='sample' else 'queue','--profile',str(Path(profile).resolve()),'--random-items',str(int(n)),'--seed',str(int(seed))]
     if collection:args+=['--collection',collection]
     if operation=='sample':args+=['--dry-run','--output-dir',str(output)]
+    if operation in ('preview','queue'):args+=['--missing-fields']
     if operation=='queue':args+=['--apply']
     return args
 
@@ -44,7 +46,7 @@ class WorkflowPanel:
         bar=ttk.Frame(self.window,padding=12);bar.pack(fill='x')
         for label,op in [('Status','inspect'),('Preview migration','migrate'),('Apply migration','migrate_apply'),('Random dry run','sample')]:ttk.Button(bar,text=label,command=lambda op=op:self.start(op)).pack(side='left',padx=3)
         bar=ttk.Frame(self.window,padding=(12,0));bar.pack(fill='x')
-        for label,op in [('Preview queue','preview'),('Queue sample','queue'),('Run queued batch','work')]:ttk.Button(bar,text=label,command=lambda op=op:self.start(op)).pack(side='left',padx=3)
+        for label,op in [('Preview queue','preview'),('Queue missing fields','queue'),('Run queued batch','work')]:ttk.Button(bar,text=label,command=lambda op=op:self.start(op)).pack(side='left',padx=3)
         ttk.Button(bar,text='Stop process',command=self.stop).pack(side='left',padx=3)
         ttk.Button(bar,text='Open report',command=self.open_report).pack(side='right')
         ttk.Checkbutton(self.window,text='Include failed jobs when running a queued batch',variable=self.retry_failed).pack(anchor='w',padx=12,pady=4)
@@ -67,11 +69,12 @@ class WorkflowPanel:
             if operation in ('sample','preview','queue'):load_profile(self.profile.get())
             n=int(self.n.get());seed=int(self.seed.get());folder=Path(self.output.get()).expanduser().resolve()/('run-'+time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:6])
             args=command(self.config,operation,self.profile.get(),n,seed,folder,self.collection.get().strip())
+            if operation in ('sample','work'):args+=['--progress-json']
             if operation=='work' and self.retry_failed.get():args+=['--retry-failed']
             if operation=='migrate_apply' and not messagebox.askyesno('Apply metadata migration','Apply the metadata migration with its validated backup? Close other library windows first. Preview migration shows the planned changes.',parent=self.window):return
             if operation=='queue' and not messagebox.askyesno('Queue metadata extraction',f'Queue up to {n} randomly selected items using seed {seed}? No model runs until you start a batch. Preview queue lists the candidates.',parent=self.window):return
             if operation=='work' and not messagebox.askyesno('Run metadata batch',f'Run and save findings for up to {n} queued items? Stop process leaves interrupted jobs resumable. Close the main app first if it owns this managed library.',parent=self.window):return
-            self.current_output=[];self.target_count=n;self.operation=operation;self.started=time.monotonic();self.completed=0;self.retries=0;self.accepted=0;self.counts={};self.last_report=folder/'report.html' if operation in ('sample','work') else None
+            self.current_output=[];self.progress_event=None;self.operation=operation;self.started=time.monotonic();self.completed=0;self.retries=0;self.accepted=0;self.counts={};self.last_report=folder/'report.html' if operation in ('sample','work') else None
             self.process=subprocess.Popen(args,cwd=str(Path(__file__).resolve().parents[1]),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',errors='replace',env={**os.environ,'PYTHONIOENCODING':'utf-8','PYTHONUNBUFFERED':'1'},creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             self.status.set('Running '+operation+'…')
             import threading
@@ -88,6 +91,10 @@ class WorkflowPanel:
             for _ in range(100):
                 kind,value=self.events.get_nowait()
                 if kind=='line':
+                    if value.startswith(PREFIX):
+                        self.progress_event=json.loads(value[len(PREFIX):])
+                        self.progress_updated=time.monotonic()
+                        continue
                     if self.operation=='inspect':self.current_output.append(value)
                     self.log.configure(state='normal');self.log.insert('end',value)
                     if len(self.log.get('1.0','end-1c'))>80000:self.log.delete('1.0','end-80000c')
@@ -97,16 +104,17 @@ class WorkflowPanel:
                         self.completed+=1;self.counts[match[1]]=self.counts.get(match[1],0)+1;self.retries+=int(match[2])>1;self.accepted+=match[1]=='extracted'
                 else:
                     self.status.set(('Complete' if value==0 else 'Stopped / failed (exit '+str(value)+')')+' · '+str(self.completed)+' completed · '+str(self.retries)+' retried. See output for details.')
+                    if self.progress_event is not None:
+                        label='Complete' if value==0 else 'Stopped / failed'
+                        self.status.set(label+' · '+format_progress(self.progress_event))
                     if value==0 and self.operation=='inspect':
                         try:
                             data=json.loads(''.join(self.current_output));self.status.set(str(data['eligible_sources'])+' eligible sources · '+('Metadata migration required' if data['metadata_schema'] is None else ' · '.join(str(item['count'])+' '+item['status'] for item in data.get('jobs',[])) or 'Queue empty'))
                         except (ValueError,KeyError):pass
                     self.operation=None
         except queue.Empty:pass
-        if self.operation and self.process and self.process.poll() is None:
-            elapsed=time.monotonic()-self.started;rate=self.completed/max(elapsed,.01)*60
-            remaining=max(0,self.target_count-self.completed)/rate if rate else None
-            self.status.set(f'{self.completed} completed · {rate:.2f} items/min · {self.retries} retried · {self.accepted} auto-extracted'+(f' · up to {remaining:.1f} min remaining' if remaining is not None else ' · estimating after first item'))
+        if self.operation in ('sample','work') and self.progress_event is not None:
+            self.status.set(format_progress(self.progress_event,time.monotonic()-self.progress_updated))
         self.poll_id=self.window.after(100,self.poll)
 
     def stop(self):
