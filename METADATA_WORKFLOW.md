@@ -92,7 +92,15 @@ Alternatively, rerun extraction over the same sample using `run --manifest data/
 
 ## 5. Queue existing or newly ingested documents
 
-After adding a field to your existing profile JSON, open **Metadata review → Extraction controls** and choose that profile. Use **Preview queue** to see which fields are eligible per source, **Queue missing fields** to create jobs, then **Run queued batch**. Current values, manual clears and pending work are protected. Each new job stores its selected fields. Jobs already queued keep their saved profile.
+After saving the updated profile, choose **Metadata review → Extraction controls → Backfill missing fields**. This runs extraction immediately, up to the batch limit. Use it again to continue. Select **Retry failed and unknown fields** to retry those results. Review suggestions under **needs_review**, or choose **all** to see every status.
+
+The equivalent single command processes all eligible sources. Add `--limit 20` for a smaller batch or `--collection papers` for a single collection. Reports are saved in a new folder under `metadata-reports` beside your config. Use `--retry-incomplete` to retry unknown and failed fields.
+
+```text
+python -m local_search.metadata --config local-search.json backfill --profile metadata-profile.json
+```
+
+Matching pending backfills resume automatically. Other queued profiles keep their saved settings and can be processed with **Run queued batch**. The separate queue commands below are for staging work for later.
 
 Preview a collection backfill, then apply it.
 

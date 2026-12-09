@@ -328,6 +328,13 @@ def main(argv=None):
     backup_parser=sub.add_parser('backup');backup_parser.add_argument('--output',required=True)
     restore_parser=sub.add_parser('restore');restore_parser.add_argument('--backup',required=True);restore_parser.add_argument('--apply',action='store_true')
     apply_parser=sub.add_parser('apply-report');apply_parser.add_argument('--report-dir',required=True);apply_parser.add_argument('--apply',action='store_true');apply_parser.add_argument('--accept-reviewed',action='store_true');apply_parser.add_argument('--force',action='store_true')
+    fill = sub.add_parser('backfill', help='Extract missing fields and resume matching backfills')
+    fill.add_argument('--profile', required=True)
+    fill.add_argument('--collection', action='append', default=[])
+    fill.add_argument('--limit', type=int)
+    fill.add_argument('--retry-incomplete', action='store_true', help='Retry failed and unknown fields')
+    fill.add_argument('--output-dir')
+    fill.add_argument('--progress-json', action='store_true')
     args=parser.parse_args(argv)
     if args.command=='gui':
         from .metadata_gui import launch
@@ -403,6 +410,10 @@ def main(argv=None):
                         key=register(library.db,load_profile(args.profile))
                         library.db.execute('INSERT INTO metadata_policies VALUES(?,?,?) ON CONFLICT(collection) DO UPDATE SET profile_hash=excluded.profile_hash,mode=excluded.mode',(args.collection,key,args.mode))
                 result={'collection':args.collection,'mode':args.mode}
+            elif args.command=='backfill':
+                if not args.output_dir:
+                    args.output_dir=Path(args.config).resolve().parent/'metadata-reports'/f'backfill-{time.time_ns()}'
+                result=backfill(library,config,args)
             elif args.command=='queue':
                 profile=load_profile(args.profile)
                 with library.db:
@@ -471,6 +482,72 @@ def main(argv=None):
         print(json.dumps(result,ensure_ascii=False,indent=2))
 
 
+
+def backfill(library, config, args):
+    """Run matching outstanding jobs and queue uncovered fields in one operation."""
+    if args.limit is not None and args.limit < 1:
+        raise ValueError('limit must be positive')
+    profile = load_profile(args.profile)
+    db = library.db
+    jobs = []
+    counts = {'new': 0, 'resumed': 0, 'retried': 0, 'unknown': 0, 'failed': 0, 'other_pending': 0}
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        for source in eligible(db, args.collection, deduplicate=False):
+            if args.limit and len(jobs) >= args.limit:
+                break
+            ident = source['source_id']
+            blocked = protected_fields(db, ident, include_attempts=False)
+            wanted = {field['name'] for field in profile['fields']} - blocked
+            if not wanted:
+                continue
+            records = db.execute(
+                """SELECT j.*, p.definition FROM metadata_jobs j
+                   JOIN metadata_profiles p ON j.profile_hash=p.hash
+                   WHERE j.source_uuid=? AND j.content_hash=?
+                   AND j.status IN ('pending','running','unknown','failed')
+                   ORDER BY j.created_at""",
+                (source['source_uuid'], source['text_hash']),
+            ).fetchall()
+            for row in records:
+                saved = json.loads(row['definition'])
+                names = {field['name'] for field in saved['fields']}
+                overlap = names & wanted
+                if not overlap:
+                    continue
+                expected = {**profile,'name':profile['name']+BACKFILL_SUFFIX,
+                            'fields':[f for f in profile['fields'] if f['name'] in names]}
+                retry = row['status'] in ('failed','unknown')
+                if retry and not args.retry_incomplete:
+                    counts[row['status']] += 1
+                    wanted -= overlap
+                    continue
+                if saved != expected or names != overlap:
+                    if not retry:
+                        counts['other_pending'] += 1
+                        wanted -= overlap
+                    continue
+                wanted -= overlap
+                if args.limit and len(jobs) >= args.limit:
+                    break
+                jobs.append(dict(row))
+                counts['retried' if retry else 'resumed'] += 1
+            if not wanted or (args.limit and len(jobs) >= args.limit):
+                continue
+            fields = [field for field in profile['fields'] if field['name'] in wanted]
+            subset = {**profile,'name':profile['name']+BACKFILL_SUFFIX,'fields':fields}
+            key = register(db, subset)
+            job_id = enqueue(db, ident, key)
+            job = dict(db.execute('SELECT * FROM metadata_jobs WHERE id=?',(job_id,)).fetchone())
+            if job['status'] == 'pending':
+                jobs.append(job)
+                counts['new'] += 1
+    print('Backfill: ' + ', '.join(f'{name}={count}' for name,count in counts.items()), file=sys.stderr, flush=True)
+    result = run_jobs(library,config,args,jobs)
+    result['backfill'] = counts
+    return result
+
+
 def run_queued(library,config,args):
     from .model import GGUF
     if not 1<=args.limit<=10000:raise ValueError('limit must be 1..10000')
@@ -480,6 +557,10 @@ def run_queued(library,config,args):
     if collections:
         where+=' AND source_uuid IN (SELECT source_uuid FROM sources WHERE collection IN ('+','.join('?' for _ in collections)+'))';params.extend(collections)
     jobs=[dict(r) for r in library.db.execute('SELECT * FROM metadata_jobs WHERE '+where+' ORDER BY created_at LIMIT ?',params+[args.limit])]
+    return run_jobs(library,config,args,jobs)
+
+
+def run_jobs(library,config,args,jobs):
     progress=ExtractionProgress(len(jobs), emit_progress if getattr(args,'progress_json',False) else None)
     if not jobs:return {'items':0}
     directory=Path(args.output_dir)

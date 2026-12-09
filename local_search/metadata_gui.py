@@ -29,7 +29,7 @@ class MetadataApp:
         self.status=tk.StringVar(value='Loading findings…');self.filter=tk.StringVar(value='needs_review')
         bar=ttk.Frame(root,padding=12);bar.pack(fill='x')
         ttk.Label(bar,text='Metadata review',font=('Segoe UI',16,'bold')).pack(side='left')
-        ttk.Combobox(bar,textvariable=self.filter,values=('needs_review','accepted','extracted','unknown','failed','all'),state='readonly',width=16).pack(side='right')
+        ttk.Combobox(bar,textvariable=self.filter,values=('needs_review','accepted','extracted','unknown','failed','pending','running','all'),state='readonly',width=16).pack(side='right')
         ttk.Button(bar,text='Refresh',command=self.refresh).pack(side='right',padx=8)
         filters=ttk.Frame(root,padding=(12,0));filters.pack(fill='x')
         self.query=tk.StringVar();self.collection=tk.StringVar();self.profile_filter=tk.StringVar();self.queue_status=tk.StringVar()

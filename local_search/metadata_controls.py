@@ -17,13 +17,15 @@ from .metadata_profile import load_profile,validate_profile,TYPES
 
 
 def command(config,operation,profile=None,n=20,seed=1,output=None,collection=''):
-    if operation not in ('inspect','migrate','migrate_apply','preview','queue','sample','work'):raise ValueError('Unknown workflow operation')
+    if operation not in ('inspect','migrate','migrate_apply','preview','queue','sample','work','backfill'):raise ValueError('Unknown workflow operation')
     if not 1<=int(n)<=10000:raise ValueError('Choose 1–10,000 items')
     interpreter=Path(sys.executable)
     if interpreter.name.lower()=='pythonw.exe' and interpreter.with_name('python.exe').is_file():interpreter=interpreter.with_name('python.exe')
     args=[str(interpreter),'-m','local_search.metadata','--config',str(Path(config).resolve())]
     if operation=='inspect':return args+['inspect']
     if operation.startswith('migrate'):return args+['migrate']+(['--apply'] if operation=='migrate_apply' else [])
+    if operation=='backfill':
+        return args+['backfill','--profile',str(Path(profile).resolve()),'--limit',str(n),'--output-dir',str(output)]+(['--collection',collection] if collection else [])
     if operation=='work':return args+['work','--limit',str(int(n)),'--output-dir',str(output)]+(['--collection',collection] if collection else [])
     args+=['run' if operation=='sample' else 'queue','--profile',str(Path(profile).resolve()),'--random-items',str(int(n)),'--seed',str(int(seed))]
     if collection:args+=['--collection',collection]
@@ -37,7 +39,7 @@ class WorkflowPanel:
     def __init__(self,parent,config_path):
         self.window=tk.Toplevel(parent);self.window.title('Metadata extraction controls');self.window.geometry('860x680')
         self.config=Path(config_path).resolve();self.process=None;self.events=queue.Queue();self.completed=0;self.retries=0;self.accepted=0;self.last_report=None;self.counts={};self.operation=None;self.retry_failed=tk.BooleanVar(value=False);self.editors=[]
-        self.profile=tk.StringVar(value=str(self.config.parent/'metadata-profile.json'));self.n=tk.StringVar(value='20');self.seed=tk.StringVar(value='1');self.collection=tk.StringVar();self.output=tk.StringVar(value=str(self.config.parent/'metadata-reports'));self.status=tk.StringVar(value='Choose a profile, run a random trial, review quality, then queue a bounded batch.')
+        self.profile=tk.StringVar(value=str(self.config.parent/'metadata-profile.json'));self.n=tk.StringVar(value='20');self.seed=tk.StringVar(value='1');self.collection=tk.StringVar();self.output=tk.StringVar(value=str(self.config.parent/'metadata-reports'));self.status=tk.StringVar(value='Choose a profile and click Backfill missing fields.')
         frame=ttk.Frame(self.window,padding=12);frame.pack(fill='x');frame.columnconfigure(1,weight=1)
         for row,(label,var) in enumerate([('Field profile',self.profile),('Random items / batch limit',self.n),('Sample seed',self.seed),('Collection (blank = all)',self.collection),('Report folder',self.output)]):
             ttk.Label(frame,text=label).grid(row=row,column=0,sticky='w',pady=4);ttk.Entry(frame,textvariable=var).grid(row=row,column=1,sticky='ew',padx=8)
@@ -46,11 +48,11 @@ class WorkflowPanel:
         bar=ttk.Frame(self.window,padding=12);bar.pack(fill='x')
         for label,op in [('Status','inspect'),('Preview migration','migrate'),('Apply migration','migrate_apply'),('Random dry run','sample')]:ttk.Button(bar,text=label,command=lambda op=op:self.start(op)).pack(side='left',padx=3)
         bar=ttk.Frame(self.window,padding=(12,0));bar.pack(fill='x')
-        for label,op in [('Preview queue','preview'),('Queue missing fields','queue'),('Run queued batch','work')]:ttk.Button(bar,text=label,command=lambda op=op:self.start(op)).pack(side='left',padx=3)
+        for label,op in [('Backfill missing fields','backfill'),('Run queued batch','work')]:ttk.Button(bar,text=label,command=lambda op=op:self.start(op)).pack(side='left',padx=3)
         ttk.Button(bar,text='Stop process',command=self.stop).pack(side='left',padx=3)
         ttk.Button(bar,text='Open report',command=self.open_report).pack(side='right')
-        ttk.Checkbutton(self.window,text='Include failed jobs when running a queued batch',variable=self.retry_failed).pack(anchor='w',padx=12,pady=4)
-        ttk.Label(self.window,text='Dry runs do not write metadata. Queue/migration/batch actions are explicit. Samples use the selected profile and seed; batches use each queued job’s saved profile and the collection filter. Close the main app before a managed-library write batch; only one local model owner runs at a time.',wraplength=810,padding=12).pack(anchor='w')
+        ttk.Checkbutton(self.window,text='Retry failed and unknown fields on backfill (failed jobs only for queued batches)',variable=self.retry_failed).pack(anchor='w',padx=12,pady=4)
+        ttk.Label(self.window,text='Backfill runs the selected profile up to the batch limit. Run queued batch uses saved job profiles. Close the main app before a managed-library write batch.',wraplength=810,padding=12).pack(anchor='w')
         self.log=ScrolledText(self.window,wrap='word',height=16,state='disabled');self.log.pack(fill='both',expand=True,padx=12)
         ttk.Label(self.window,textvariable=self.status,wraplength=810,padding=12).pack(fill='x')
         self.window.protocol('WM_DELETE_WINDOW',self.close);self.poll_id=self.window.after(100,self.poll)
@@ -66,15 +68,16 @@ class WorkflowPanel:
     def start(self,operation):
         if self.operation is not None:self.status.set('Finish or stop the current process first.');return
         try:
-            if operation in ('sample','preview','queue'):load_profile(self.profile.get())
+            if operation in ('sample','preview','queue','backfill'):load_profile(self.profile.get())
             n=int(self.n.get());seed=int(self.seed.get());folder=Path(self.output.get()).expanduser().resolve()/('run-'+time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:6])
             args=command(self.config,operation,self.profile.get(),n,seed,folder,self.collection.get().strip())
-            if operation in ('sample','work'):args+=['--progress-json']
+            if operation in ('sample','work','backfill'):args+=['--progress-json']
+            if operation=='backfill' and self.retry_failed.get():args+=['--retry-incomplete']
             if operation=='work' and self.retry_failed.get():args+=['--retry-failed']
             if operation=='migrate_apply' and not messagebox.askyesno('Apply metadata migration','Apply the metadata migration with its validated backup? Close other library windows first. Preview migration shows the planned changes.',parent=self.window):return
             if operation=='queue' and not messagebox.askyesno('Queue metadata extraction',f'Queue up to {n} randomly selected items using seed {seed}? No model runs until you start a batch. Preview queue lists the candidates.',parent=self.window):return
             if operation=='work' and not messagebox.askyesno('Run metadata batch',f'Run and save findings for up to {n} queued items? Stop process leaves interrupted jobs resumable. Close the main app first if it owns this managed library.',parent=self.window):return
-            self.current_output=[];self.progress_event=None;self.operation=operation;self.started=time.monotonic();self.completed=0;self.retries=0;self.accepted=0;self.counts={};self.last_report=folder/'report.html' if operation in ('sample','work') else None
+            self.current_output=[];self.progress_event=None;self.operation=operation;self.started=time.monotonic();self.completed=0;self.retries=0;self.accepted=0;self.counts={};self.last_report=folder/'report.html' if operation in ('sample','work','backfill') else None
             self.process=subprocess.Popen(args,cwd=str(Path(__file__).resolve().parents[1]),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',errors='replace',env={**os.environ,'PYTHONIOENCODING':'utf-8','PYTHONUNBUFFERED':'1'},creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             self.status.set('Running '+operation+'…')
             import threading
@@ -113,7 +116,7 @@ class WorkflowPanel:
                         except (ValueError,KeyError):pass
                     self.operation=None
         except queue.Empty:pass
-        if self.operation in ('sample','work') and self.progress_event is not None:
+        if self.operation in ('sample','work','backfill') and self.progress_event is not None:
             self.status.set(format_progress(self.progress_event,time.monotonic()-self.progress_updated))
         self.poll_id=self.window.after(100,self.poll)
 
