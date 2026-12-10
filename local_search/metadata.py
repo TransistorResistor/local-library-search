@@ -23,7 +23,13 @@ def load_model(config):
     model, lease, _ = open_model(config['model'])
     try:
         from .library_management import digest
-        model.metadata_model_info={'artifact_sha256':digest(Path(config['model']['path'])),'settings':config['model'],'runtime':model.diagnostics().get('runtime')}
+        settings=config['model']
+        if settings.get('backend','gguf')=='server':
+            model.metadata_model_info={'backend':'server','model':model.name,'endpoint':model.base,
+                                       'settings':{key:settings[key] for key in ('context','output','thinking') if key in settings},
+                                       'runtime':model.protocol}
+        else:
+            model.metadata_model_info={'artifact_sha256':digest(Path(settings['path'])),'settings':{key:value for key,value in settings.items() if key!='backend' and not key.startswith('server_')},'runtime':model.diagnostics().get('runtime')}
         model.metadata_load_seconds=time.perf_counter()-started
     except BaseException:
         close_session(model, lease)

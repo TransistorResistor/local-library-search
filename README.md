@@ -1,6 +1,6 @@
 # Local Library Search
 
-Index PDF folders and web clipper SQLite databases in a local SQLite FTS5 library. **Search** works without a model. **Ask** uses a local GGUF to answer questions with citations. The desktop app and CLI both run locally.
+Index PDF folders and web clipper SQLite databases in a local SQLite FTS5 library. **Search** works without a model. **Ask** answers questions with citations using a local GGUF or a configured inference server.
 
 1. [Install and launch](#1-install)
 2. [Configure sources](#2-configure-your-sources)
@@ -35,7 +35,7 @@ The native runtime may need a compiler or an appropriate prebuilt wheel. Use the
 .\.venv\Scripts\python.exe -m local_search gui
 ```
 
-In **Settings → Library & sources**, choose the library database and add PDF folders or web clipper databases. To use Ask, choose a GGUF under **Local model**. Click **Save settings**, then **Refresh index**. Use **Search** for keyword queries or **Ask** for questions and follow-ups. The model status at the top of the window shows whether weights are loaded. Use **Unload model** in Local model settings to release them.
+In **Settings → Library & sources**, choose the library database and add PDF folders or web clipper databases. To use Ask, select a GGUF or [configure a server](#connecting-to-an-inference-server) under **Local model**. Click **Save settings**, then **Refresh index**. Use **Search** for keyword queries or **Ask** for questions and follow-ups. With a saved configuration, the app opens on **Ask**, the leftmost tab. On first launch it opens **Settings** for setup. The toolbar shows the active server model or whether local weights are loaded. Use **Unload model** in Local model settings to release local weights.
 
 Search, indexing and inference share a background worker. Use **Stop operation** during inference or refresh. Cancellation is cooperative, so native loading, prompt processing or filesystem work can take time to stop. Set **Auto-refresh seconds** to 0 for manual refreshes, or to 300 for five-minute refreshes while the app is open.
 
@@ -200,6 +200,46 @@ When one GPU drives both the desktop and inference, leave headroom by reducing G
 - **No search matches:** broaden the query, quote punctuation, try fewer AND terms, and use title search. Zero hits do not prove absence.
 - **DLL/model architecture errors:** verify 64-bit Python, runtime/model compatibility and CUDA versions; test CPU mode first.
 - **Wrong answer despite a correct citation:** inspect the saved trace and original source. A real citation does not guarantee a correct interpretation.
+
+## Connecting to an inference server
+
+In **Settings → Local model**, choose `server` as the backend, enter the base
+URL and served model ID, and save. Use **Test model / server** to verify a
+generation. If the server requires authentication, enter the *name* of the
+environment variable that holds its bearer token and start the app from an
+environment where it is set. Use HTTPS for connections that leave a trusted
+local network.
+
+The equivalent `model` settings in the app JSON are:
+
+```json
+{
+  "backend": "server",
+  "server_url": "http://localhost:8080/v1",
+  "server_model": "your-served-model",
+  "server_protocol": "llama.cpp",
+  "context": 32768,
+  "output": 4096,
+  "thinking": false
+}
+```
+
+Select **OpenAI-compatible** for a generic chat endpoint. It needs to support
+streaming chat completions. Configure thinking on that server. The llama.cpp
+protocol passes the thinking setting and tries the server's prompt token-count
+endpoint. With a generic server or an older llama.cpp build, the app uses a
+conservative UTF-8 byte estimate. Set the context cap to the context available
+per request on the server. Grammar repair uses schema constraints with
+llama.cpp. For other servers that support schema-constrained responses, set
+`server_json_schema` to true.
+
+Ask and metadata extraction use the selected backend in both the GUI and CLI.
+The app sends text prompts and retrieved excerpts to the configured server.
+Indexing, retrieval, reranking and stored results stay with the desktop app.
+The server reports token usage when supported. The app uses server timings when provided and otherwise estimates decode
+throughput from streamed text arrivals. Stop closes the client stream after
+the next read returns. `server_timeout` controls the connection/read timeout
+and defaults to 180 seconds.
 
 ## Editing prompts
 

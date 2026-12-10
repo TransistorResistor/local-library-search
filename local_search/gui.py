@@ -76,7 +76,9 @@ class App:
         self.setup=ttk.Frame(self.setup_canvas,padding=12);window=self.setup_canvas.create_window((0,0),window=self.setup,anchor='nw')
         self.setup.bind('<Configure>',lambda e:self.setup_canvas.configure(scrollregion=self.setup_canvas.bbox('all')))
         self.setup_canvas.bind('<Configure>',lambda e:self.setup_canvas.itemconfigure(window,width=e.width))
-        self.tabs.add(self.search_tab,text='Search');self.tabs.add(self.ask_tab,text='Ask');self.tabs.add(self.setup_tab,text='Settings')
+        self.tabs.add(self.ask_tab,text='Ask')
+        self.tabs.add(self.search_tab,text='Search')
+        self.tabs.add(self.setup_tab,text='Settings')
         from .conversations import ConversationStore
         self.conversation_store=ConversationStore(self.path)
         self.build_search();self.build_setup()
@@ -85,7 +87,7 @@ class App:
         self.active_library=tk.StringVar(value='Active library: '+str((self.path.parent/Path(self.raw['database'])).resolve()))
         self.library_label=ttk.Label(root,textvariable=self.active_library,padding=(14,2),wraplength=1050);self.library_label.pack(side='bottom',fill='x',before=self.tabs)
         root.bind('<Configure>',self.resize_labels)
-        if not self.path.exists():self.tabs.select(self.setup_tab)
+        self.tabs.select(self.ask_tab if self.path.exists() else self.setup_tab)
         threading.Thread(target=self.worker,daemon=True).start();root.after(80,self.poll);root.after(1000,self.auto_refresh);root.protocol('WM_DELETE_WINDOW',self.close)
 
     def button(self,parent,text,command,**pack):
@@ -156,9 +158,30 @@ class App:
         self.button(row,'Stop updating selected',self.remove_source,side='left')
         self.button(row,'Toggle closed snapshot',self.toggle_snapshot,side='left',padx=5)
         ttk.Label(library_page,text='Closed snapshot is only for a stopped clipper. Live WAL/journal files are refused.',wraplength=760).pack(anchor='w',pady=4)
-        model=ttk.LabelFrame(model_page,text='Local GGUF model',padding=8);model.pack(fill='x',pady=8);model.columnconfigure(1,weight=1)
+        model=ttk.LabelFrame(model_page,text='Inference model',padding=8);model.pack(fill='x',pady=8);model.columnconfigure(1,weight=1)
         cfg=self.raw.get('model',{})
-        self.entry(model,0,'GGUF file','path',cfg.get('path',''),'file')
+        ttk.Label(model,text='Backend').grid(row=0,column=0,sticky='w')
+        self.vars['backend']=tk.StringVar(value=cfg.get('backend','gguf'))
+        ttk.Combobox(model,textvariable=self.vars['backend'],values=('gguf','server'),
+                     state='readonly').grid(row=0,column=1,sticky='w')
+        self.entry(model,1,'GGUF file','path',cfg.get('path',''),'file')
+        self.entry(model,2,'Server base URL','server_url',cfg.get('server_url',''))
+        self.entry(model,3,'Server model ID','server_model',cfg.get('server_model',''))
+        self.entry(model,4,'API key environment variable (optional)','server_key_env',cfg.get('server_key_env',''))
+        ttk.Label(model,text='Server protocol').grid(row=5,column=0,sticky='w')
+        self.vars['server_protocol']=tk.StringVar(value=cfg.get('server_protocol','llama.cpp'))
+        ttk.Combobox(model,textvariable=self.vars['server_protocol'],values=('llama.cpp','OpenAI-compatible'),
+                     state='readonly').grid(row=5,column=1,sticky='w')
+        local_controls=model.grid_slaves(row=1)
+        server_controls=[widget for row in range(2,6) for widget in model.grid_slaves(row=row)]
+        def show_backend(*_):
+            use_server=self.vars['backend'].get()=='server'
+            for widget in local_controls:
+                widget.grid_remove() if use_server else widget.grid()
+            for widget in server_controls:
+                widget.grid() if use_server else widget.grid_remove()
+        self.vars['backend'].trace_add('write',show_backend)
+        show_backend()
         model=disclosure(model,'Advanced model settings');model.columnconfigure(1,weight=1)
         self.entry(model,1,'PyTorch DLL folder (optional)','torch_lib',cfg.get('torch_lib',''),'dir')
         for row,label,key,default in [(2,'Total context tokens','context',12000),(3,'Output reserve, including thinking','output',2000),(4,'GPU layers (0 = CPU, -1 = all)','gpu_layers',0)]:self.entry(model,row,label,key,cfg.get(key,default))
@@ -189,7 +212,7 @@ class App:
         self.button(actions,'Index status',self.index_status,side='left')
         ttk.Label(actions,text='Changes apply on the next operation.').pack(side='right',padx=8)
         model_actions=ttk.Frame(model_page);model_actions.pack(fill='x',pady=8)
-        self.button(model_actions,'Load & test model',self.model_check,side='left')
+        self.button(model_actions,'Test model / server',self.model_check,side='left')
         self.button(model_actions,'Unload model',lambda:self.submit(self.unload),side='left',padx=6)
         self.button(model_actions,'Model diagnostics',self.model_diagnostics,side='left',padx=6)
         self.button(rank_page,'Unload / reset reranker',lambda:self.submit(self.unload_reranker),side='left',padx=5)
@@ -221,7 +244,13 @@ class App:
             model={k:self.vars[k].get() for k in ('path','torch_lib','cache_k','cache_v','flash_attention','kv_offload','thinking')}
             for key in ('context','output','gpu_layers'):model[key]=int(self.vars[key].get())
             if model['context']<1024 or not 64<=model['output']<model['context'] or model['gpu_layers']< -1:raise ValueError('Check context, output reserve and GPU layers.')
-            validate_cache(model['cache_k'],model['cache_v'],model['flash_attention'])
+            for key in ('backend','server_url','server_model','server_key_env','server_protocol'):
+                model[key]=self.vars[key].get().strip()
+            if model['backend']=='server':
+                from .inference_server import validate_server
+                validate_server({**self.raw.get('model',{}),**model})
+            else:
+                validate_cache(model['cache_k'],model['cache_v'],model['flash_attention'])
             if not model['torch_lib']:model.pop('torch_lib')
             interval=int(self.vars['refresh_seconds'].get())
             cache_mb=int(self.vars['cache_mb'].get())
@@ -745,8 +774,12 @@ class App:
 
     def poll(self):
         if hasattr(self,'model_status'):
-            name=Path(json.loads(self.model_key).get('path','')).name if self.model is not None and self.model_key else ''
-            self.model_status.set('Model loaded: '+name if self.model is not None else 'Model: not loaded')
+            settings=json.loads(self.model_key) if self.model is not None and self.model_key else {}
+            if settings.get('backend')=='server':
+                self.model_status.set('Server model: '+settings['server_model'])
+            else:
+                name=Path(settings.get('path','')).name
+                self.model_status.set('Model loaded: '+name if self.model is not None else 'Model: not loaded')
         if self.ingesting:self.display_ingest_progress()
         if self.ask_active and self.busy:
             elapsed=time.perf_counter()-self.operation_started
@@ -1048,7 +1081,7 @@ class App:
             model=self.loaded_model(config)
             if self.cancel.is_set():return {'status':'cancelled'}
             result=model.complete([{'role':'user','content':'Reply with READY.'}],on_event=self.emit)
-            return {'response':result['choices'][0]['text'],'usage':result.get('usage'),'timings':result.get('timings'),'load_seconds':self.last_load_seconds,'DLL folders':model.dlls.paths,'diagnostics':model.diagnostics()}
+            return {'response':result['choices'][0]['text'],'usage':result.get('usage'),'timings':result.get('timings'),'load_seconds':self.last_load_seconds,'DLL folders':getattr(getattr(model,'dlls',None),'paths',[]),'diagnostics':model.diagnostics()}
         self.submit(work,self.display_report,inference=True)
 
     def question_model(self):

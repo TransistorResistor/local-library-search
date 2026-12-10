@@ -83,7 +83,7 @@ def main():
             with model_session(config['model']) as model:
                 if args.command=='model-check':
                     result=model.complete([{'role':'user','content':'Reply with the single word READY.'}])
-                    result['dll_directories']=model.dlls.paths
+                    if hasattr(model,'dlls'):result['dll_directories']=model.dlls.paths
                     result['diagnostics']=model.diagnostics()
                 else:
                     from .agent import ask as ask_library

@@ -114,7 +114,13 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
         key=tuple(sorted(saved))
         if key not in note_cache:
             if len(note_cache)>100:note_cache.clear()
-            note_cache[key]=len(model.llm.tokenize(packed({i:compact(v) for i,v in saved.items()}).encode('utf-8'),add_bos=False)) if saved else 0
+            text = packed({i:compact(v) for i,v in saved.items()})
+            if not saved:
+                note_cache[key] = 0
+            elif hasattr(model, 'count_text'):
+                note_cache[key] = model.count_text(text)
+            else:
+                note_cache[key] = len(model.llm.tokenize(text.encode('utf-8'), add_bos=False))
         used=note_cache[key]
         return {'used_tokens':used,'limit_tokens':note_tokens,'remaining_tokens':max(0,note_tokens-used),'items':len(saved)}
     def finish(**result):

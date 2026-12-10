@@ -1,4 +1,4 @@
-"""Manage a GGUF instance and its process-wide inference lease."""
+"""Open and close local GGUF and server inference sessions."""
 import time
 from contextlib import contextmanager
 
@@ -6,8 +6,20 @@ from .inference_lock import InferenceLease
 
 
 def open_model(settings):
+    backend = settings.get('backend', 'gguf')
+    if backend == 'server':
+        from .inference_server import InferenceServer
+
+        started = time.perf_counter()
+        model = InferenceServer(settings)
+        return model, None, time.perf_counter() - started
+    if backend != 'gguf':
+        raise ValueError('Model backend must be gguf or server')
+
     from .model import GGUF
 
+    settings = {key: value for key, value in settings.items()
+                if key != 'backend' and not key.startswith('server_')}
     lease = InferenceLease()
     started = time.perf_counter()
     try:

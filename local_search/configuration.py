@@ -30,6 +30,12 @@ def configuration(path):
     for source in data['sources']:
         if Path(source['path'])==Path(data['database']):raise ValueError('Library database must not overwrite a source database')
     model=data.setdefault('model',{})
+    if model.get('backend','gguf')=='server':
+        from .inference_server import validate_server
+
+        validate_server(model)
+    elif model.get('backend','gguf')!='gguf':
+        raise ValueError('Model backend must be gguf or server')
     note_tokens=data.get('agent_options',{}).get('note_tokens',6000)
     if type(note_tokens) is not int or not 64<=note_tokens<=32768:raise ValueError('Notebook budget must be 64..32768 tokens')
     if data.get('agent_options',{}).get('effort','legacy') not in ('legacy','quick','balanced','thorough'):raise ValueError('Invalid answer effort mode')

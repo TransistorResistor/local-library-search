@@ -2,7 +2,7 @@
 
 Metadata is a separate local sidecar. It reads indexed text, writes only the search library's metadata tables and leaves source PDFs/clipper databases unchanged. The workflow supports custom fields/prompts, random trials, JSON recovery, migration, reviewed writes and resumable queued jobs.
 
-Use the same configuration file as the desktop app. The examples below use `local-search.json`.
+Use the same configuration file as the desktop app. The examples below use `local-search.json`. Extraction uses the backend saved under **Settings → Local model**. If you choose a server, the worker sends the extraction instructions and selected excerpts to that endpoint. [Server setup](README.md#connecting-to-an-inference-server)
 
 ## 1. Define fields and prompts
 

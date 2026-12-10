@@ -88,6 +88,9 @@ class GGUF:
 
     def count(self,messages):return len(self.tokens(messages)[0])
 
+    def count_text(self, text):
+        return len(self.llm.tokenize(text.encode('utf-8'), add_bos=False))
+
     def complete_json(self,messages,schema,on_event=None):
         return self.complete(messages,on_event=on_event,json_schema=schema)
 
