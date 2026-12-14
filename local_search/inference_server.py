@@ -1,7 +1,11 @@
 """HTTP inference adapter for OpenAI-compatible chat servers."""
+from contextlib import closing
 import json
 import os
 import time
+import queue
+import socket
+import threading
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -76,7 +80,64 @@ class InferenceServer:
             error.close()
             raise ServerResponseError(status) from None
         except (URLError, TimeoutError, OSError) as error:
-            raise ValueError(f'Inference server connection failed ({type(error).__name__})') from None
+            raise InferenceServerError(f'Inference server connection failed ({type(error).__name__})') from None
+
+    def _lines(self, path, payload, deadline=None):
+        """Deliver response lines within one wall-clock deadline."""
+        pending = queue.Queue(maxsize=32)
+        stopped = threading.Event()
+        active = []
+        if deadline is None:
+            deadline = time.monotonic() + self.timeout
+
+        def send(item):
+            while not stopped.is_set():
+                try:
+                    pending.put(item, timeout=.05)
+                    return
+                except queue.Full:
+                    pass
+
+        def read():
+            try:
+                with self._request(path, payload) as response:
+                    raw = getattr(getattr(response, 'fp', None), 'raw', None)
+                    active.append(getattr(raw, '_sock', None))
+                    if stopped.is_set():
+                        return
+                    for line in response:
+                        if stopped.is_set():
+                            return
+                        send(line)
+            except Exception as error:
+                send(error)
+            finally:
+                send(None)
+
+        if self._cancelled():
+            return
+        threading.Thread(target=read, daemon=True).start()
+        try:
+            while not self._cancelled():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise InferenceServerError('Inference request exceeded its time limit')
+                try:
+                    item = pending.get(timeout=min(.05, remaining))
+                except queue.Empty:
+                    continue
+                if item is None:
+                    return
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            stopped.set()
+            if active and active[0] is not None:
+                try:
+                    active[0].shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def _messages(self, messages):
         payload = {'model': self.name, 'messages': messages}
@@ -97,29 +158,38 @@ class InferenceServer:
         count = None
         if self._can_count and not self._cancelled():
             try:
-                with self._request('/chat/completions/input_tokens', payload) as response:
-                    count = json.load(response)['input_tokens']
+                body = b''.join(self._lines('/chat/completions/input_tokens', payload))
+                if not self._cancelled():
+                    count = json.loads(body)['input_tokens']
             except ServerResponseError as error:
                 if error.status not in (404, 405, 501):
                     raise
                 self._can_count = False
+            except (ValueError, KeyError, TypeError) as error:
+                if isinstance(error, InferenceServerError):raise
+                raise InferenceServerError('Invalid server token-count response') from None
         if type(count) is not int or count < 0:
             count = 64 + sum(32 + self.count_text(message['content']) for message in messages)
         if len(self._counts) >= 64:
             self._counts.clear()
-        self._counts[key] = count
+        if not self._cancelled():
+            self._counts[key] = count
         return count
 
-    def complete_json(self, messages, schema, on_event=None):
-        return self.complete(messages, on_event=on_event, json_schema=schema)
+    supports_output_budget = True
 
-    def complete(self, messages, on_event=None, json_schema=None):
+    def complete_json(self, messages, schema, on_event=None, max_tokens=None):
+        return self.complete(messages, on_event=on_event, json_schema=schema, max_tokens=max_tokens)
+
+    def complete(self, messages, on_event=None, json_schema=None, max_tokens=None):
+        output = self.output if max_tokens is None else min(self.output, max_tokens)
         started = time.perf_counter()
-        reserved = self.count(messages) + self.output
-        if reserved > self.context:
+        deadline = time.monotonic() + self.timeout
+        reserved = self.count(messages) + output
+        if reserved > self.context and not self._cancelled():
             raise ValueError('Prompt plus output reserve exceeds the configured server context cap')
         constrained = json_schema is not None and self.schema_supported and not self.thinking
-        payload = {**self._messages(messages), 'max_tokens': self.output, 'temperature': 0,
+        payload = {**self._messages(messages), 'max_tokens': output, 'temperature': 0,
                    'stream': True, 'stream_options': {'include_usage': True}}
         if constrained:
             payload['response_format'] = {
@@ -135,7 +205,7 @@ class InferenceServer:
         native_timing = {}
         if not self._cancelled():
             try:
-                with self._request('/chat/completions', payload) as response:
+                with closing(self._lines('/chat/completions', payload, deadline)) as response:
                     for line in response:
                         if self._cancelled():
                             break
@@ -144,9 +214,12 @@ class InferenceServer:
                         data = line[5:].strip()
                         if data == b'[DONE]':
                             break
-                        event = json.loads(data)
+                        try:
+                            event = json.loads(data)
+                        except ValueError:
+                            raise InferenceServerError('Invalid inference server streaming response') from None
                         if event.get('error'):
-                            raise ValueError('Inference server returned a streaming error')
+                            raise InferenceServerError('Inference server returned a streaming error')
                         usage = event.get('usage') or usage
                         native_timing = event.get('timings') or native_timing
                         if not event.get('choices'):
@@ -162,9 +235,9 @@ class InferenceServer:
                             if on_event:
                                 on_event({'type': 'text', 'text': content})
             except (OSError, TimeoutError) as error:
-                raise ValueError(f'Inference stream interrupted ({type(error).__name__})') from None
+                raise InferenceServerError(f'Inference stream interrupted ({type(error).__name__})') from None
         if not self._cancelled() and finish not in ('stop', 'length'):
-            raise ValueError('Inference server ended without a complete text response')
+            raise InferenceServerError('Inference server ended without a complete text response')
         ended = time.perf_counter()
         generated = usage.get('completion_tokens')
         rate = ((generated - 1) / (last - first)
@@ -186,7 +259,11 @@ class InferenceServer:
                 'json_schema_constrained': constrained}
 
 
-class ServerResponseError(ValueError):
+class InferenceServerError(ValueError):
+    pass
+
+
+class ServerResponseError(InferenceServerError):
     def __init__(self, status):
         self.status = status
         super().__init__(f'Inference server returned HTTP {status}. Check its URL, model ID and authentication.')

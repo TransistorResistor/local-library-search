@@ -10,37 +10,78 @@ import sys
 import threading
 import time
 from pathlib import Path
+from .inference_server import InferenceServerError
 from .metadata_progress import ExtractionProgress, emit_progress
 from .metadata_profile import load_profile,validate_profile,profile_hash,instructions,schema_for,parse_and_validate,canonical
 from .metadata_store import inspect,migrate,migrated,register,enqueue,commit_result
-from .metadata_resolver import BACKFILL_SUFFIX, protected_fields
+from .metadata_resolver import BACKFILL_SUFFIX, protected_fields, backfill_coverage
 from .sqlite_paths import connect_readonly,network_path
 
 
 def load_model(config):
-    from .model_session import close_model as close_session, open_model
+    from .model_session import ModelSession
     started=time.perf_counter()
-    model, lease, _ = open_model(config['model'])
+    session = ModelSession(config['model'])
+    model = session.model
     try:
-        from .library_management import digest
         settings=config['model']
         if settings.get('backend','gguf')=='server':
             model.metadata_model_info={'backend':'server','model':model.name,'endpoint':model.base,
                                        'settings':{key:settings[key] for key in ('context','output','thinking') if key in settings},
                                        'runtime':model.protocol}
         else:
-            model.metadata_model_info={'artifact_sha256':digest(Path(settings['path'])),'settings':{key:value for key,value in settings.items() if key!='backend' and not key.startswith('server_')},'runtime':model.diagnostics().get('runtime')}
+            model.metadata_model_info={'artifact_sha256':cached_model_digest(Path(settings['path']), config.get('verify_model_fingerprint',False)),'settings':{key:value for key,value in settings.items() if key!='backend' and not key.startswith('server_')},'runtime':model.diagnostics().get('runtime')}
         model.metadata_load_seconds=time.perf_counter()-started
     except BaseException:
-        close_session(model, lease)
+        session.close()
         raise
-    model.metadata_lease=lease
+    model.metadata_session=session
     return model
 
 
+def cached_model_digest(path, verify=False):
+    from tempfile import NamedTemporaryFile
+    from .library_management import digest
+
+    path = path.resolve()
+    cache = Path(os.environ.get('LOCALAPPDATA', Path.home() / '.cache')) / 'LocalLibrarySearch' / 'model-fingerprints'
+    key = hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()
+    entry = cache / (key + '.json')
+
+    def identity():
+        stat = path.stat()
+        return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+    before = identity()
+    if not verify:
+        try:
+            saved = json.loads(entry.read_text('utf-8'))
+            value = saved['sha256']
+            if saved['identity'] == before and isinstance(value, str) and len(value) == 64:
+                return value
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    value = digest(path)
+    if identity() != before:
+        raise ValueError('Model file changed during fingerprinting')
+    temporary = None
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=cache, delete=False, mode='w', encoding='utf-8') as stream:
+            temporary = Path(stream.name)
+            json.dump({'identity': before, 'sha256': value}, stream)
+        temporary.replace(entry)
+    except OSError:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return value
+
+
 def close_model(model):
-    from .model_session import close_model as close_session
-    close_session(model, model.metadata_lease)
+    model.metadata_session.close()
 
 
 def model_key(model):
@@ -129,13 +170,22 @@ def prepare(source,model,profile):
     def build(count):
         excerpts=excerpts_for(source,count)
         return [{'role':'system','content':system},{'role':'user','content':canonical({'source_id':source['source_id'],'title_for_orientation_only':source['title'],'excerpts':excerpts})}],excerpts
-    low=0;high=min(profile['max_chars'],source['total_chars'],200000)
-    if model.count(build(0)[0])>ceiling:raise ValueError('Field prompts/schema exceed input budget')
-    while low<high:
-        mid=(low+high+1)//2
-        if model.count(build(mid)[0])<=ceiling:low=mid
-        else:high=mid-1
-    messages,excerpts=build(low)
+    high=min(profile['max_chars'],source['total_chars'],200000)
+    messages,excerpts=build(high)
+    full_count=model.count(messages)
+    if full_count>ceiling:
+        empty_count=model.count(build(0)[0])
+        if empty_count>ceiling:raise ValueError('Field prompts/schema exceed input budget')
+        estimate=max(0,min(high-1,high*(ceiling-empty_count)//(full_count-empty_count)))
+        messages,excerpts=build(estimate)
+        if not excerpts or model.count(messages)>ceiling:
+            low=0
+            high=estimate-1 if excerpts else high-1
+            while low<high:
+                mid=(low+high+1)//2
+                if model.count(build(mid)[0])<=ceiling:low=mid
+                else:high=mid-1
+            messages,excerpts=build(low)
     if not excerpts:raise ValueError('No source text fits the input budget')
     return messages,excerpts
 
@@ -145,21 +195,40 @@ def extract(source,model,profile):
     result={'source':{k:v for k,v in source.items() if k not in ('front','back','page_ranges')},'status':'failed','attempts':[],'issues':[]}
     result['model']=getattr(model,'metadata_model_info',{'adapter':type(model).__module__+'.'+type(model).__qualname__})
     result['profile_hash']=profile_hash(profile)
-    try:base,excerpts=prepare(source,model,profile)
-    except (ValueError,TypeError) as error:result['issues']=[str(error)];return result
-    result['excerpts']=excerpts;result['evaluated_chars']=sum(len(e['text']) for e in excerpts)
-    result['full_indexed_text']=result['evaluated_chars']==source['total_chars']
-    prompt=base;kind='extract';repaired=False;previous=None;candidate=None;issues=[]
+    had_cancel_event=hasattr(model,'cancel_event')
     external_cancel=getattr(model,'cancel_event',None)
-    if external_cancel is None:model.cancel_event=threading.Event()
     timed_out=threading.Event()
-    def timeout():timed_out.set();model.cancel_event.set()
+
+    class ItemCancellation:
+        def is_set(self):
+            return timed_out.is_set() or (external_cancel is not None and external_cancel.is_set())
+
+    model.cancel_event=ItemCancellation()
+    def timeout():timed_out.set()
     timer=threading.Timer(max(.01,deadline-time.perf_counter()),timeout);timer.daemon=True;timer.start()
     try:
+        try:
+            base,excerpts=prepare(source,model,profile)
+        except InferenceServerError:
+            if not model.cancel_event.is_set():raise
+        except (ValueError,TypeError) as error:
+            result['issues']=[str(error)]
+            if not model.cancel_event.is_set():return result
+        if model.cancel_event.is_set():
+            if timed_out.is_set():result['issues']=['Per-item time budget exhausted']
+            else:result['status']='cancelled'
+            return result
+        result['excerpts']=excerpts;result['evaluated_chars']=sum(len(e['text']) for e in excerpts)
+        result['full_indexed_text']=result['evaluated_chars']==source['total_chars']
+        prompt=base;kind='extract';repaired=False;previous=None;candidate=None;issues=[]
         for attempt in range(profile['max_attempts']):
             if timed_out.is_set() or time.perf_counter()>=deadline:result['issues']=['Per-item time budget exhausted'];break
             if model.cancel_event.is_set():result['status']='cancelled';break
             if model.count(prompt)>min(profile['max_input_tokens'],model.context-model.output):result['issues']=['Recovery prompt exceeds input budget; no truncated repair attempted'];break
+            if model.cancel_event.is_set():
+                if timed_out.is_set():result['issues']=['Per-item time budget exhausted']
+                else:result['status']='cancelled'
+                break
             record={'number':attempt+1,'kind':kind,'messages':prompt};call_started=time.perf_counter();parsed=None
             try:
                 thinking=getattr(model,'thinking',None)
@@ -175,6 +244,7 @@ def extract(source,model,profile):
                 raw=response['choices'][0]['text'];candidate=raw.rsplit('</think>',1)[-1].strip()
                 record.update(raw_output=raw,timings=response.get('timings',{}),usage=response.get('usage',{}),json_schema_constrained=response.get('json_schema_constrained'))
                 if timed_out.is_set():raise TimeoutError('Per-item time budget exhausted')
+                if model.cancel_event.is_set():result['status']='cancelled';break
                 if response['choices'][0].get('finish_reason')=='length':raise ValueError('Truncated output; retry extraction with a smaller bounded answer')
                 parsed,issues=parse_and_validate(raw,profile,excerpts)
                 record['issues']=issues
@@ -191,6 +261,10 @@ def extract(source,model,profile):
                 previous=parsed
                 prompt=base+[{'role':'user','content':'Correct these validation errors using only the original excerpts: '+canonical(issues)}];kind='targeted_retry'
                 result.update(metadata=parsed,issues=issues,status='needs_review')
+            except InferenceServerError:
+                if not timed_out.is_set():raise
+                result.update(status='failed',issues=['Per-item time budget exhausted'])
+                break
             except Exception as error:
                 record.update(error_type=type(error).__name__,error=str(error),outcome='rejected');result['issues']=[str(error)]
                 if timed_out.is_set():result['status']='failed'
@@ -205,15 +279,23 @@ def extract(source,model,profile):
         if result['status']=='needs_review' and result.get('issues'):result['review_reason']='Validation issues remain; acceptance is blocked'
     finally:
         timer.cancel()
-        if external_cancel is None:del model.cancel_event
+        if had_cancel_event:model.cancel_event=external_cancel
+        else:del model.cancel_event
         result['total_seconds']=time.perf_counter()-started
         result['raw_output']=result['attempts'][-1].get('raw_output','') if result['attempts'] else ''
     return result
 
 
-def write_item(directory,index,result,profile,dry_run=True):
+def write_item(directory,index,result,profile,dry_run=True,retention="diagnostic"):
     from demo_metadata_extraction import write_report
     location=directory/('item-'+str(index));run={'dry_run':dry_run,'source_ids':[result['source']['source_id']],'system_prompt':instructions(profile),'results':[dict(result,validation_issues=result.get('issues',[]))]}
+    if retention != 'diagnostic':
+        item=run['results'][0]
+        item['attempts']=[{k:v for k,v in attempt.items() if k not in ('messages','raw_output')}
+                          for attempt in result['attempts']]
+        run['system_prompt']=''
+        if retention == 'compact':
+            item.pop('raw_output',None)
     write_report(location,run)
     return {'source_id':result['source']['source_id'],'status':result['status'],'attempts':len(result['attempts']),'first_attempt_valid':bool(result['attempts'] and result['attempts'][0].get('outcome')=='valid'),'format_repair_used':any(a['kind']=='format_repair' for a in result['attempts']),'seconds':result.get('total_seconds',0),'report':location.name+'/report.html'}
 
@@ -234,7 +316,7 @@ def write_summary(directory,manifest,summaries):
     (directory/'report.html').write_text('\n'.join(parts+['</ul>']),'utf-8')
 
 
-def run_sample(path,model,profile,directory,selection,dry_run=True,library=None,force=False,progress=None):
+def run_sample(path,model,profile,directory,selection,dry_run=True,library=None,force=False,progress=None,retention="diagnostic"):
     directory=Path(directory)
     if directory.exists() and any(directory.iterdir()):raise ValueError('Choose a new empty output directory to preserve prior reports')
     directory.mkdir(parents=True,exist_ok=True)
@@ -254,7 +336,7 @@ def run_sample(path,model,profile,directory,selection,dry_run=True,library=None,
             if selected.get('source_uuid') is not None and source['source_uuid']!=selected['source_uuid']:raise ValueError('Sample source identity changed; rerun selection')
         except ValueError as error:
             result={'source':dict(selected,title='Source '+str(selected['source_id']),total_chars=0),'status':'stale','attempts':[],'issues':[str(error)]}
-            summaries.append(write_item(directory,index,result,profile,dry_run));write_summary(directory,manifest,summaries);progress.row(result);continue
+            summaries.append(write_item(directory,index,result,profile,dry_run,retention));write_summary(directory,manifest,summaries);progress.row(result);continue
         job=None
         if library is not None and not dry_run:
             with library.db:
@@ -267,7 +349,7 @@ def run_sample(path,model,profile,directory,selection,dry_run=True,library=None,
                 library.db.execute("UPDATE metadata_jobs SET status='running',model_hash=?,updated_at=? WHERE id=?",(job['model_hash'],time.time(),job_id))
         result=extract(source,model,profile)
         if job:result['status']=commit_result(library,job,result,profile)
-        summaries.append(write_item(directory,index,result,profile,dry_run));write_summary(directory,manifest,summaries)
+        summaries.append(write_item(directory,index,result,profile,dry_run,retention));write_summary(directory,manifest,summaries)
         print('Source '+str(source['source_id'])+': '+result['status']+' ('+str(len(result['attempts']))+' attempts)',file=sys.stderr,flush=True)
         progress.row(result)
     return {'dry_run':dry_run,'items':len(summaries),'report':str(directory/'report.html'),'results':summaries}
@@ -396,7 +478,7 @@ def main(argv=None):
         model=load_model(config) if selection['selected'] else None
         try:
             progress.start()
-            result=run_sample(path,model,profile,args.output_dir,selection,progress=progress)
+            result=run_sample(path,model,profile,args.output_dir,selection,progress=progress,retention=config.get("metadata_report_retention","diagnostic"))
         finally:
             if model is not None:close_model(model)
         print(json.dumps(result,ensure_ascii=False,indent=2));return
@@ -480,7 +562,7 @@ def main(argv=None):
                         selection={k:v for k,v in manifest.items() if k not in ('dry_run','profile','profile_hash','database')}
                     else:selection=select_sample(library.db,None if args.all else args.random_items,args.seed,args.collection,args.folder,not args.source_sampling)
                     model=load_model(config) if selection['selected'] else None
-                    try:result=run_sample(library.path,model,profile,args.output_dir,selection,False,library,args.force)
+                    try:result=run_sample(library.path,model,profile,args.output_dir,selection,False,library,args.force,retention=config.get("metadata_report_retention","diagnostic"))
                     finally:
                         if model is not None:close_model(model)
                 else:
@@ -496,58 +578,74 @@ def backfill(library, config, args):
     profile = load_profile(args.profile)
     db = library.db
     jobs = []
-    counts = {'new': 0, 'resumed': 0, 'retried': 0, 'unknown': 0, 'failed': 0, 'other_pending': 0}
-    with db:
-        db.execute('BEGIN IMMEDIATE')
-        for source in eligible(db, args.collection, deduplicate=False):
-            if args.limit and len(jobs) >= args.limit:
-                break
-            ident = source['source_id']
-            blocked = protected_fields(db, ident, include_attempts=False)
-            wanted = {field['name'] for field in profile['fields']} - blocked
-            if not wanted:
-                continue
-            records = db.execute(
-                """SELECT j.*, p.definition FROM metadata_jobs j
-                   JOIN metadata_profiles p ON j.profile_hash=p.hash
-                   WHERE j.source_uuid=? AND j.content_hash=?
-                   AND j.status IN ('pending','running','unknown','failed')
-                   ORDER BY j.created_at""",
-                (source['source_uuid'], source['text_hash']),
-            ).fetchall()
-            for row in records:
-                saved = json.loads(row['definition'])
-                names = {field['name'] for field in saved['fields']}
-                overlap = names & wanted
-                if not overlap:
+    counts = {'new': 0, 'resumed': 0, 'retried': 0, 'unknown': 0, 'failed': 0, 'other_pending': 0,
+              'eligible': 0, 'covered': 0, 'deferred': 0, 'reactivated': 0,
+              'existing_terminal': 0}
+    sources = eligible(db, args.collection, deduplicate=False)
+    counts['eligible'] = len(sources)
+    for start in range(0,len(sources),100):
+        batch = sources[start:start+100]
+        if args.limit and len(jobs) >= args.limit:
+            counts['deferred'] += len(sources)-start
+            break
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            coverage, records_by_source = backfill_coverage(db, batch)
+            for source in batch:
+                ident = source['source_id']
+                if ident not in coverage:
+                    counts['deferred'] += 1
                     continue
-                expected = {**profile,'name':profile['name']+BACKFILL_SUFFIX,
-                            'fields':[f for f in profile['fields'] if f['name'] in names]}
-                retry = row['status'] in ('failed','unknown')
-                if retry and not args.retry_incomplete:
-                    counts[row['status']] += 1
-                    wanted -= overlap
+                blocked = coverage[ident]
+                wanted = {field['name'] for field in profile['fields']} - blocked
+                if not wanted:
+                    counts['covered'] += 1
                     continue
-                if saved != expected or names != overlap:
-                    if not retry:
-                        counts['other_pending'] += 1
-                        wanted -= overlap
-                    continue
-                wanted -= overlap
                 if args.limit and len(jobs) >= args.limit:
-                    break
-                jobs.append(dict(row))
-                counts['retried' if retry else 'resumed'] += 1
-            if not wanted or (args.limit and len(jobs) >= args.limit):
-                continue
-            fields = [field for field in profile['fields'] if field['name'] in wanted]
-            subset = {**profile,'name':profile['name']+BACKFILL_SUFFIX,'fields':fields}
-            key = register(db, subset)
-            job_id = enqueue(db, ident, key)
-            job = dict(db.execute('SELECT * FROM metadata_jobs WHERE id=?',(job_id,)).fetchone())
-            if job['status'] == 'pending':
-                jobs.append(job)
-                counts['new'] += 1
+                    counts['deferred'] += 1
+                    continue
+                records = records_by_source.get(ident, ())
+                for row in records:
+                    saved = json.loads(row['definition'])
+                    names = {field['name'] for field in saved['fields']}
+                    overlap = names & wanted
+                    if not overlap:
+                        continue
+                    expected = {**profile,'name':profile['name']+BACKFILL_SUFFIX,
+                                'fields':[f for f in profile['fields'] if f['name'] in names]}
+                    retry = row['status'] in ('failed','unknown')
+                    if retry and not args.retry_incomplete:
+                        counts[row['status']] += 1
+                        wanted -= overlap
+                        continue
+                    if saved != expected or names != overlap:
+                        if not retry:
+                            counts['other_pending'] += 1
+                            wanted -= overlap
+                        continue
+                    wanted -= overlap
+                    if args.limit and len(jobs) >= args.limit:
+                        break
+                    jobs.append(dict(row))
+                    counts['retried' if retry else 'resumed'] += 1
+                if not wanted or (args.limit and len(jobs) >= args.limit):
+                    continue
+                fields = [field for field in profile['fields'] if field['name'] in wanted]
+                subset = {**profile,'name':profile['name']+BACKFILL_SUFFIX,'fields':fields}
+                key = register(db, subset)
+                job_id = enqueue(db, ident, key)
+                job = dict(db.execute('SELECT * FROM metadata_jobs WHERE id=?',(job_id,)).fetchone())
+                if job['status'] == 'stale':
+                    db.execute("UPDATE metadata_jobs SET status='pending',updated_at=? WHERE id=?",
+                               (time.time(), job_id))
+                    job = dict(db.execute('SELECT * FROM metadata_jobs WHERE id=?',(job_id,)).fetchone())
+                    jobs.append(job)
+                    counts['reactivated'] += 1
+                elif job['status'] == 'pending':
+                    jobs.append(job)
+                    counts['new'] += 1
+                else:
+                    counts['existing_terminal'] += 1
     print('Backfill: ' + ', '.join(f'{name}={count}' for name,count in counts.items()), file=sys.stderr, flush=True)
     result = run_jobs(library,config,args,jobs)
     result['backfill'] = counts
@@ -555,7 +653,6 @@ def backfill(library, config, args):
 
 
 def run_queued(library,config,args):
-    from .model import GGUF
     if not 1<=args.limit<=10000:raise ValueError('limit must be 1..10000')
     statuses=['pending','running']+(['failed'] if args.retry_failed else [])
     where='status IN ('+','.join('?' for _ in statuses)+')';params=list(statuses)
@@ -567,35 +664,15 @@ def run_queued(library,config,args):
 
 
 def run_jobs(library,config,args,jobs):
-    progress=ExtractionProgress(len(jobs), emit_progress if getattr(args,'progress_json',False) else None)
     if not jobs:return {'items':0}
-    directory=Path(args.output_dir)
-    if directory.exists() and any(directory.iterdir()):raise ValueError('Choose a new empty output directory to preserve prior reports')
-    directory.mkdir(parents=True,exist_ok=True);model=load_model(config);summaries=[]
-    try:
-        progress.start()
-        for index,job in enumerate(jobs,1):
-            profile=validate_profile(json.loads(library.db.execute('SELECT definition FROM metadata_profiles WHERE hash=?',(job['profile_hash'],)).fetchone()[0]))
-            if profile_hash(profile)!=job['profile_hash']:
-                with library.db:library.db.execute("UPDATE metadata_jobs SET status='failed',issues=?,updated_at=? WHERE id=?",(canonical(['Prompt engine changed; register the updated profile and requeue explicitly']),time.time(),job['id']))
-                progress.row()
-                continue
-            from .metadata_store import current_source
-            current=current_source(library.db,job['source_id'])
-            if not current or current['source_uuid']!=job['source_uuid'] or current['text_hash']!=job['content_hash']:
-                with library.db:library.db.execute("UPDATE metadata_jobs SET status='stale',updated_at=? WHERE id=?",(time.time(),job['id']))
-                progress.row()
-                continue
-            with library.db:library.db.execute("UPDATE metadata_jobs SET status='running',updated_at=? WHERE id=?",(time.time(),job['id']))
-            job['model_hash']=model_key(model)
-            with library.db:library.db.execute('UPDATE metadata_jobs SET model_hash=? WHERE id=?',(job['model_hash'],job['id']))
-            source=read_source(library.path,job['source_id']);result=extract(source,model,profile)
-            result['status']=commit_result(library,job,result,profile);summaries.append(write_item(directory,index,result,profile,False))
-            print('Source '+str(job['source_id'])+': '+result['status']+' ('+str(len(result['attempts']))+' attempts)',file=sys.stderr,flush=True)
-            progress.row(result)
-    finally:close_model(model)
-    write_summary(directory,{'dry_run':False,'selected':[{'source_id':job['source_id']} for job in jobs]},summaries)
-    return {'items':len(summaries),'report':str(directory/'report.html'),'results':summaries}
+    from .library_guard import LibraryGuard
+    # The OS releases the queue lock if the worker exits unexpectedly.
+    with LibraryGuard(str(library.path)+'.metadata-worker', exclusive=True):
+        from .metadata_scheduler import run_claimed_jobs
+        return run_claimed_jobs(library,config,args,jobs,load_model=load_model,
+                                close_model=close_model,model_key=model_key,
+                                read_source=read_source,extract=extract,
+                                write_item=write_item,write_summary=write_summary)
 
 
 if __name__=='__main__':

@@ -14,6 +14,9 @@ def main():
     p.add_argument('--config',default='local-search.json')
     sub=p.add_subparsers(dest='command',required=True)
     ingest=sub.add_parser('ingest');ingest.add_argument('--watch',type=int,metavar='SECONDS')
+    ingest.add_argument('--verify',action='store_true',help='Hash all PDFs even when file attributes match')
+    ingest.add_argument('--source',action='append',help='Refresh this collection now, regardless of policy. Repeat to select multiple.')
+    ingest.add_argument('--all-sources',action='store_true',help='Refresh every source regardless of policy')
     sub.add_parser('status')
     cat=sub.add_parser('catalog');cat.add_argument('--offset',type=int,default=0);cat.add_argument('--limit',type=int,default=20);cat.add_argument('--status');cat.add_argument('--title-query')
     cat.add_argument('--input-mode',choices=('simple','advanced'),default='advanced')
@@ -43,12 +46,15 @@ def main():
     if args.command=='ingest':
         from .progress import terminal
         terminal('Opening ingestion library: '+config['database'])
+        if args.verify:
+            for source in config['sources']:
+                if source['type']=='folder':source['refresh_mode']='full'
     from .library_management import configured_library
     with configured_library(config) as library:
         if args.command=='ingest':
             from .progress import TerminalProgress
             while True:
-                result=refresh(library,config,on_progress=TerminalProgress());print(json.dumps(result,ensure_ascii=False,indent=2),flush=True)
+                result=refresh(library,config,on_progress=TerminalProgress(),selected=args.source,force=args.all_sources or args.verify);print(json.dumps(result,ensure_ascii=False,indent=2),flush=True)
                 if library.management and config.get('library_sync',{}).get('auto_sync',False):
                     try:library.management.sync()
                     except Exception as error:terminal('Library sync pending: '+str(error))
@@ -91,7 +97,7 @@ def main():
                     if args.max_rounds is not None and not 1<=args.max_rounds<=100:raise ValueError('max-rounds must be 1..100')
                     rerank_config=RerankConfig(**config.get('reranker',{}))
                     reranker=Reranker(rerank_config) if rerank_config.enabled else None
-                    try:result=ask_library(library,model,args.question,max_rounds=args.max_rounds,prompts_file=config.get('prompts_file'),reranker=reranker,note_tokens=args.note_tokens if args.note_tokens is not None else config.get('agent_options',{}).get('note_tokens',6000),effort=args.effort or config.get('agent_options',{}).get('effort','legacy'),first_turn_json=config.get('agent_options',{}).get('first_turn_json',False),repair_invalid_json=config.get('agent_options',{}).get('repair_invalid_json',True))
+                    try:result=ask_library(library,model,args.question,max_rounds=args.max_rounds,prompts_file=config.get('prompts_file'),reranker=reranker,note_tokens=args.note_tokens if args.note_tokens is not None else config.get('agent_options',{}).get('note_tokens',6000),effort=args.effort or config.get('agent_options',{}).get('effort','legacy'),first_turn_json=config.get('agent_options',{}).get('first_turn_json',False),repair_invalid_json=config.get('agent_options',{}).get('repair_invalid_json',True),tool_output_tokens=config.get('agent_options',{}).get('tool_output_tokens'))
                     finally:
                         if reranker:reranker.close()
                     if args.trace:

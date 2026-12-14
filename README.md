@@ -383,3 +383,39 @@ affected clipper source.
 ## License
 
 MIT. See [LICENSE](LICENSE). Optional dependencies retain their respective licenses; model weights must be obtained and used under their own licenses.
+
+
+### PDF refresh modes
+
+Quick refresh is the default for PDF folders. The first refresh records file attributes and the extraction policy. Later refreshes skip hashing PDFs whose saved attributes and policy match. Sources with a refresh warning are retried.
+
+Run **python -m local_search ingest --verify** to hash every PDF, or set **refresh_mode** to **full** on a folder source to do this every time, including from the GUI. Verified files can still reuse extraction results keyed by their content hash and policy.
+
+
+### Inference controls
+
+Set **metadata_concurrency** to 1–8 in the main configuration. It defaults to 1 and applies to queued server extraction. Start with 2 if the server can process parallel requests. Each job receives its own session and cancellation scope. The scheduler serialises writes to the library.
+
+Set **agent_options.tool_output_tokens** to a value such as 512 to cap exploratory Ask responses. The configured model output limit applies to final synthesis. If an exploratory response hits the cap and another round is available, Ask uses the next round for synthesis. The cap is opt-in because Qwen thinking and early answers also use space in exploratory rounds.
+
+For a small reproducible comparison, run **python -m local_search.benchmark --config local-search.json --tool-tokens 512** with a Qwen model configured. It uses synthetic documents and reports answer text, expected-term checks, wall-clock time and token usage where available.
+
+
+### Uploaded clipper PDFs
+
+Refresh the library to index PDF attachment names and references from the clipper. Right-click a result or an Ask citation to save the PDF or open a classic Outlook draft with it attached. Outlook drafts require Windows, classic Outlook and the optional pywin32 package. The action opens an editable draft for you to send.
+
+Set the optional service_url on the clipper source in the JSON configuration to the clipper's HTTP(S) base URL. This enables Open in clipper and Open PDF and allows retrieval across machines. Without it, saved PDFs can be retrieved from a locally readable clipper database. Network database sources require the HTTP service for attachment retrieval.
+
+Custom actions can use Action(..., requires_pdf=True) with the default source kinds, and access source.attachments, source.has_pdf, source.pdf_bytes(index) or the source.pdf_path(index) context manager. The index defaults to the first PDF, with the primary PDF listed first. A temporary file from pdf_path is available for the duration of the context manager.
+
+
+### Per-source refresh policies
+
+In **Settings → Library & sources**, select a source, choose **Set refresh policy**, and save Settings. **Every refresh** is the default. **Scheduled** checks the source on the first regular refresh after the interval elapses. **On demand** skips routine scans entirely. Existing results stay searchable for skipped sources. Changes and deletions become visible after the next scan.
+
+Use **Refresh selected source** to check one source immediately. The source table shows the last successful check in local time. Failed or cancelled checks leave that timestamp unchanged. A scheduled source with no successful check is due immediately. An on-demand source needs one explicit refresh to populate its index.
+
+In JSON, set refresh_policy to every, scheduled or manual on the source entry. For scheduled sources, also set refresh_interval_hours, such as 168 for weekly checks. These policies apply to PDF folders and clipper databases. The CLI accepts **ingest --source COLLECTION** (repeatable) and **ingest --all-sources**. The existing **ingest --verify** checks all PDFs regardless of policy unless narrowed with **--source**.
+
+See the [right-click and metadata transfer reference](LOCAL_SEARCH_TOOL_GUIDE.md#right-click-source-actions-and-metadata-transfer) for the full menu and Python callback contract.

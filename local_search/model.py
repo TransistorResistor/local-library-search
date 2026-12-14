@@ -91,18 +91,21 @@ class GGUF:
     def count_text(self, text):
         return len(self.llm.tokenize(text.encode('utf-8'), add_bos=False))
 
-    def complete_json(self,messages,schema,on_event=None):
-        return self.complete(messages,on_event=on_event,json_schema=schema)
+    supports_output_budget = True
 
-    def complete(self,messages,on_event=None,json_schema=None):
+    def complete_json(self,messages,schema,on_event=None, max_tokens=None):
+        return self.complete(messages,on_event=on_event,json_schema=schema,max_tokens=max_tokens)
+
+    def complete(self,messages,on_event=None,json_schema=None,max_tokens=None):
+        output=self.output if max_tokens is None else min(self.output,max_tokens)
         started=time.perf_counter()
         tokens,rendered=self.tokens(messages)
-        if len(tokens)+self.output>self.context:raise ValueError('Prompt plus output reserve exceeds the configured context cap')
+        if len(tokens)+output>self.context:raise ValueError('Prompt plus output reserve exceeds the configured context cap')
         criteria=rendered.stopping_criteria
         if getattr(self,'cancel_event',None) is not None:
             from llama_cpp import StoppingCriteriaList
             criteria=StoppingCriteriaList(list(criteria or [])+[lambda tokens,logits:self.cancel_event.is_set()])
-        options=dict(prompt=tokens,max_tokens=self.output,temperature=0,stop=rendered.stop,stopping_criteria=criteria)
+        options=dict(prompt=tokens,max_tokens=output,temperature=0,stop=rendered.stop,stopping_criteria=criteria)
         constrained=False
         if json_schema is not None and not self.thinking:
             from llama_cpp import LlamaGrammar
@@ -136,7 +139,7 @@ class GGUF:
         timing['inference_seconds']=ended-runtime_started
         timing['total_seconds']=time.perf_counter()-started
         timing['postprocessing_seconds']=max(0,timing['total_seconds']-timing['preparation_seconds']-timing['inference_seconds'])
-        response['reserved_total']=len(tokens)+self.output
+        response['reserved_total']=len(tokens)+output
         if json_schema is not None:response['json_schema_constrained']=constrained
         self.last_timing=dict(timing)
         if on_event:on_event({'type':'stream_end','approx_decode_tokens_per_second':timing.get('approx_decode_tokens_per_second')})

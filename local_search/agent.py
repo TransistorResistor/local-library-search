@@ -32,7 +32,7 @@ def agent_search_args(args):
 def packed(value):return json.dumps(value,ensure_ascii=False,separators=(',',':'))
 
 
-def ask(library,model,question,max_rounds=None,note_tokens=6000,on_event=None,prompts_file=None,reranker=None,effort='legacy',steering=None,conversation_history=None,prior_evidence=None,first_turn_json=False,repair_invalid_json=True):
+def ask(library,model,question,max_rounds=None,note_tokens=6000,on_event=None,prompts_file=None,reranker=None,effort='legacy',steering=None,conversation_history=None,prior_evidence=None,first_turn_json=False,repair_invalid_json=True,tool_output_tokens=None):
     if type(first_turn_json) is not bool or type(repair_invalid_json) is not bool:raise ValueError("JSON options must be boolean")
     history=[]
     for item in (conversation_history or [])[-40:]:
@@ -64,7 +64,7 @@ def ask(library,model,question,max_rounds=None,note_tokens=6000,on_event=None,pr
     try:
         from .conversation_evidence import restore,snapshot
         carried,dropped=restore(library,prior_evidence)
-        result=_ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,stages,searcher,effort,steering,history,carried,first_turn_json,repair_invalid_json)
+        result=_ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,stages,searcher,effort,steering,history,carried,first_turn_json,repair_invalid_json,tool_output_tokens)
         result['conversation_evidence']=snapshot(library,result.pop('_carry_results',[]))
         result['previous_evidence']={'revalidated':len(carried),'dropped':dropped}
         if hasattr(model,'diagnostics'):result['model_diagnostics']=model.diagnostics()
@@ -99,9 +99,10 @@ def ask(library,model,question,max_rounds=None,note_tokens=6000,on_event=None,pr
     return result
 
 
-def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,stages,searcher,effort,steering=None,history=None,carried=None,first_turn_json=False,repair_invalid_json=True):
+def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,stages,searcher,effort,steering=None,history=None,carried=None,first_turn_json=False,repair_invalid_json=True,tool_output_tokens=None):
     conversation=list(history or []);history_trimmed=0;base_relevance=searcher.question if searcher else question
     recent=[];notes={};seen={};exposed=set();serial=0;trace=[];checks=[];evictions=0
+    force_synthesis=False
     coverage=[];retrieval=RetrievalProgress();policy_events=[];finalising=False;instructions=[];steering_retry=False
     visible=set();prior_pool={};repairs=0
     note_cache={};compact_cache={}
@@ -170,7 +171,7 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
         if effort!='legacy':
             payload.update(coverage=checklist,coverage_evidence=sorted(pinned),unproductive_retrievals=retrieval.stalled)
             payload['instruction']='FINALISE NOW: only answer is allowed. Use visible evidence, disclose unknowns and unresolved needs.' if finalising else 'Address the next material evidence gap, or answer if ready.'
-            if retrieval.stalled>=3:payload['stall_warning']='Recent retrieval added no new excerpts. Answer if ready; otherwise target a concrete gap with a different strategy. Do not treat repeated/empty results as proof of absence.'
+            if retrieval.stalled>=3:payload['stall_warning']='Recent retrieval added no new excerpts. Repeated or empty results do not establish absence.'
         return [{'role':'system','content':system_prompt}]+conversation+[{'role':'user','content':question},{'role':'user','content':packed(payload)}]
     def retrieve(tool, callback, args):
         return call_history.execute(tool, callback, args, serial + 1, searcher)
@@ -191,15 +192,22 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
         if getattr(model,'cancel_event',None) is not None and model.cancel_event.is_set():
             return finish(status='cancelled',answer=None,trace=trace,context_checks=checks)
         forced_final = call_history.streak >= 3
-        finalising = finalising or forced_final
+        evidence_stall = effort != "legacy" and retrieval.stalled >= 3
+        finalising = finalising or forced_final or evidence_stall or force_synthesis
+        def cancelled():
+            event=getattr(model,'cancel_event',None)
+            return event is not None and event.is_set()
+
         prompt=messages();prompt_count=model.count(prompt)
-        while prompt_count+model.output>model.context and conversation:
+        while prompt_count+model.output>model.context and conversation and not cancelled():
             removed=min(2,len(conversation));del conversation[:removed];history_trimmed+=removed;prompt=messages();prompt_count=model.count(prompt)
-        while prompt_count+model.output>model.context and recent:
+        while prompt_count+model.output>model.context and recent and not cancelled():
             recent.pop(0);evictions+=1;prompt=messages();prompt_count=model.count(prompt)
         protected=set(notes)|{i for item in coverage for i in item['evidence_ids']}
-        while prompt_count+model.output>model.context and set(prior_pool)-protected:
+        while prompt_count+model.output>model.context and set(prior_pool)-protected and not cancelled():
             prior_pool.pop(next(i for i in prior_pool if i not in protected));evictions+=1;prompt=messages();prompt_count=model.count(prompt)
+        if cancelled():
+            return finish(status="cancelled",answer=None,trace=trace,context_checks=checks)
         if prompt_count+model.output>model.context:
             if instructions:return finish(status='incomplete_output',stop_reason='steering_context_limit',answer=None,trace=trace,context_checks=checks)
             raise ValueError('Question and saved notes exceed context; shorten question or notebook budget')
@@ -211,13 +219,20 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
         if on_event:on_event({'type':'round','round':step+1,'thinking':False if first_turn_json and step==0 else getattr(model,'thinking',False)})
         if on_event:on_event({'type':'activity','phase':'thinking'})
         if finalising:
-            policy_events.append({'round':step+1,'reason':'duplicate_stall' if forced_final else 'reserved_final_response'})
+            policy_events.append({'round':step+1,'reason':'duplicate_stall' if forced_final else 'retrieval_stall' if evidence_stall else 'reserved_final_response'})
             if on_event:on_event({'type':'phase','text':'Finalising answer from retrieved evidence'})
         model_started=time.perf_counter()
         use_grammar=first_turn_json and step==0
         schema=action_schema() if use_grammar else None
         if finalising and use_grammar:schema={'anyOf':[item for item in schema['anyOf'] if item['properties']['action']['const']=='answer']}
-        response=constrained(model,prompt,schema,on_event) if use_grammar else model.complete(prompt,on_event=on_event) if on_event else model.complete(prompt)
+        budget = {}
+        if tool_output_tokens is not None and not finalising and getattr(model,'supports_output_budget',False):
+            if tool_output_tokens < model.output:
+                budget['max_tokens'] = tool_output_tokens
+        if use_grammar:
+            response=constrained(model,prompt,schema,on_event,**budget)
+        else:
+            response=model.complete(prompt,**budget,**({'on_event':on_event} if on_event else {}))
         stages['model_seconds']+=time.perf_counter()-model_started
         checks.append({'reserved_total':response['reserved_total'],'usage':response.get('usage',{}),'timings':response.get('timings',{}),'finish_reason':response['choices'][0].get('finish_reason'),'model_response':response['choices'][0]['text'],'thinking':False if first_turn_json and step==0 else getattr(model,'thinking',False),'kind':'first_json' if first_turn_json and step==0 else 'normal','json_schema_constrained':response.get('json_schema_constrained')})
         if getattr(model,'cancel_event',None) is not None and model.cancel_event.is_set():
@@ -225,6 +240,9 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
         if response['choices'][0].get('finish_reason')=='length':
             trace.append({'round':step+1,'tool':'invalid','status':'rejected','submitted_action':None,'model_response':response['choices'][0]['text'],
                           'rejection':{'stage':'generation','error_type':'OutputLimit','reason':'Model response reached its output limit'},'result':{'error':'Output limit reached'}})
+            if budget and step+1 < max_rounds:
+                force_synthesis=True
+                continue
             return finish(status='output_budget_exhausted' if effort=='legacy' else 'incomplete_output',stop_reason='output_budget_exhausted',answer=None,trace=trace,context_checks=checks)
         name='invalid';action={};submitted=None;tool_started=None;rejection=None;stage='parse';save=False
         try:
@@ -268,7 +286,6 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
                         raise ValueError('Supported/conflicting coverage references must contain retrieved source evidence, not tool errors or acknowledgements')
                 if model.count([{'role':'user','content':packed(proposed_coverage)}])>min(1000,model.context//8):raise ValueError('Coverage checklist too large; shorten the needs')
                 if model.count(messages(history=[],checklist=proposed_coverage))+model.output+256>model.context:raise ValueError('Checklist evidence exceeds context; reference fewer/smaller evidence items')
-                if proposed_coverage!=coverage:retrieval.stalled=0
                 coverage=proposed_coverage
                 if on_event:on_event({'type':'coverage','items':coverage})
             if finalising and name!='answer':raise ValueError('Final response must be answer; no further tools are allowed')
@@ -289,7 +306,7 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
                 if incomplete:
                     gaps=list(dict.fromkeys(gaps+[item['need'] for item in coverage if item['status']!='supported']))
                     if not coverage:gaps.append('Requested-part coverage was not recorded; this answer may be incomplete.')
-                reason='duplicate_stall' if forced_final else 'budget_exhausted' if finalising else 'answered_with_gaps' if incomplete else 'evidence_complete' if effort!='legacy' else 'model_answer'
+                reason='duplicate_stall' if forced_final else 'retrieval_stall' if evidence_stall else 'budget_exhausted' if finalising else 'answered_with_gaps' if incomplete else 'evidence_complete' if effort!='legacy' else 'model_answer'
                 if steering is not None and not steering.finalise():
                     trace.append({'round':step+1,'tool':'answer','status':'superseded','reason':'queued_steering','submitted_action':submitted})
                     steering_retry=True
@@ -364,7 +381,7 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
         # A single large tool result is trimmed as data; the model can request smaller pages.
         entry={'evidence_id':serial,'tool':name,'submitted_action':submitted,'result':result}
         original_result=copy.deepcopy(result)
-        while model.count([{'role':'user','content':packed(compact(entry))}])>min(6000 if name in ('search_many','context_many') else 2500,model.context//3):
+        while not cancelled() and model.count([{'role':'user','content':packed(compact(entry))}])>min(6000 if name in ('search_many','context_many') else 2500,model.context//3):
             if isinstance(result,dict) and result.get('results'):
                 result['results'].pop();result['truncated_for_context']=True
                 result['next_offset']=int(action.get('offset',0))+len(result['results'])

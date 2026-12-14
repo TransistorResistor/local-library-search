@@ -15,6 +15,16 @@ def configuration(path):
         if source['type']=='clipper':
             from .ingest import clipper_metadata_mapping
             clipper_metadata_mapping(source)
+            if source.get('service_url'):
+                from .attachments import validate_service_url
+                source['service_url'] = validate_service_url(source['service_url'])
+        if source.get('refresh_mode','quick') not in ('quick','full'):raise ValueError('refresh_mode must be quick or full')
+        policy=source.get('refresh_policy','every')
+        if policy not in ('every','scheduled','manual'):
+            raise ValueError('refresh_policy must be every, scheduled or manual')
+        hours=source.get('refresh_interval_hours')
+        if policy=='scheduled' and (type(hours) not in (int,float) or not 0 < hours <= 87600):
+            raise ValueError('Scheduled sources require refresh_interval_hours above 0 and at most 87600')
         names.append(source['name'])
         source['path']=str((path.parent/Path(source['path']).expanduser()).resolve())
         if source.get('ascii_ratio',.8)<0 or source.get('ascii_ratio',.8)>1:raise ValueError('ascii_ratio must be 0..1')
@@ -36,6 +46,12 @@ def configuration(path):
         validate_server(model)
     elif model.get('backend','gguf')!='gguf':
         raise ValueError('Model backend must be gguf or server')
+    tool_tokens=data.get('agent_options',{}).get('tool_output_tokens')
+    if tool_tokens is not None and (type(tool_tokens) is not int or tool_tokens < 64):
+        raise ValueError('agent_options.tool_output_tokens must be at least 64')
+    concurrency=data.get('metadata_concurrency',1)
+    if type(concurrency) is not int or not 1 <= concurrency <= 8:
+        raise ValueError('metadata_concurrency must be 1..8')
     note_tokens=data.get('agent_options',{}).get('note_tokens',6000)
     if type(note_tokens) is not int or not 64<=note_tokens<=32768:raise ValueError('Notebook budget must be 64..32768 tokens')
     if data.get('agent_options',{}).get('effort','legacy') not in ('legacy','quick','balanced','thorough'):raise ValueError('Invalid answer effort mode')
@@ -46,4 +62,8 @@ def configuration(path):
         data['reranker']['model_dir']=str((path.parent/Path(data['reranker']['model_dir']).expanduser()).resolve())
     for key in ('path','torch_lib'):
         if model.get(key):model[key]=str((path.parent/Path(model[key]).expanduser()).resolve())
+    if data.setdefault('metadata_report_retention','diagnostic') not in ('compact','standard','diagnostic'):
+        raise ValueError('metadata_report_retention must be compact, standard or diagnostic')
+    if type(data.get('verify_model_fingerprint',False)) is not bool:
+        raise ValueError('verify_model_fingerprint must be true or false')
     return data

@@ -37,13 +37,13 @@ def action_schema(citation_ids=None):
     return schema
 
 
-def constrained(model,messages,schema,on_event=None):
+def constrained(model,messages,schema,on_event=None,**generation):
     if not hasattr(model,'complete_json'):raise ValueError('This model adapter does not support constrained JSON')
     thinking=getattr(model,'thinking',None)
     try:
         if type(thinking) is bool:model.thinking=False
         if model.count(messages)+model.output>model.context:raise ValueError('JSON formatting request exceeds the model context')
-        return model.complete_json(messages,schema,**({'on_event':on_event} if on_event else {}))
+        return model.complete_json(messages,schema,**generation,**({'on_event':on_event} if on_event else {}))
     finally:
         if type(thinking) is bool:model.thinking=thinking
 

@@ -208,3 +208,49 @@ Read `result.error`, change the specific invalid field, and retry only if still 
 | Final response must be answer | Synthesize from current evidence and disclose unresolved needs |
 
 The local trace records submitted actions, rejection stage/type/reason, coverage, notebook usage, retrieval novelty and stopping reason. An accepted format or valid citation ID is not proof that the answer is factually supported.
+
+
+## Right-click source actions and metadata transfer
+
+Right-click a Search hit or expand **Sources** under an Ask answer and right-click a source link. A Search hit with multiple matching locations uses the first displayed location. An Ask link uses the specific cited source. Menu entries depend on the selected source.
+
+| Menu item | Availability and behavior |
+| --- | --- |
+| Open original | Opens the local PDF or the clip's saved web URL |
+| Open containing folder and Copy file path | Available for local PDFs |
+| Open in clipper | Opens the clip viewer when service_url is configured |
+| Open PDF | Opens the uploaded file in the browser when service_url is configured |
+| Save PDF as | Copies a local or uploaded PDF to the chosen destination |
+| Attach PDF to Outlook draft | Opens an editable draft on Windows with classic Outlook and pywin32 |
+| View metadata | Shows source fields, resolved metadata and field origins |
+| Copy link for email | Copies a labelled link to the local file, saved web URL or clipper viewer, in that order |
+| Custom actions | Loaded from the Python file configured as source_actions_file |
+
+Multiple uploaded PDFs appear by filename in submenus, with the primary PDF listed first. Refresh the clipper source once to populate references. Uploaded PDFs with no saved URL still support the menu. A configured clipper service supports on-demand retrieval over HTTP(S). For a locally accessible clipper database, the action can read the original bytes from SQLite. Remote database sources use the HTTP service. Saving and attaching verify the stored size, SHA-256 and PDF header. Outlook opens the draft for review and sending.
+
+### What a Python action receives
+
+Set source_actions_file to the Python file path, relative to the settings file, and define an ACTIONS sequence containing Action objects from local_search.source_actions. The callback receives one SourceContext. Returning a ClipboardLink copies a labelled link. Returning a string shows status text. Returning None leaves status handling to the callback.
+
+| Property or helper | Meaning |
+| --- | --- |
+| title, kind, page | Display title, pdf or webclip, and cited page when available |
+| path, url, clipper_url | Local Path for folder PDFs, original web URL, and configured clipper viewer URL where available |
+| share_label, share_url | Caption and target used by the built-in email link |
+| metadata | Available source fields plus resolved custom fields in their stored representation |
+| metadata_values | Resolved custom field values as plain primitives, lists or objects |
+| metadata_origins | Provenance keyed by field, such as manual, imported, extracted, normalised or generated |
+| attachments | Ordered uploaded PDF references with filename, role, hash and size |
+| has_pdf | Whether a local PDF or uploaded attachment is present |
+| pdf_bytes(index=0) | Reads the PDF bytes |
+| pdf_path(index=0) | Context manager that yields the local PDF or a temporary copy of an uploaded PDF |
+
+Use requires_pdf=True for an action that works on either PDF origin. An uploaded PDF still has kind=webclip, so a custom action restricted to kinds=("pdf",) appears only on local files. Keep any copy or attachment operation within the pdf_path context. Actions are trusted local Python code and run under your account.
+
+### How metadata reaches the action
+
+The callback starts with the result's source information, then loads the matching indexed source by ID and locator where available. This adds fields such as collection, title, locator, capture or filesystem-added date, publication date, and the stored source details. The page remains available separately. If the database record cannot be matched, custom resolved values may be absent.
+
+For clipper collections, configure metadata_map on the source. For example, {"author":"author_name","topics":{"column":"topics_json","format":"json"}} imports the scalar author_name column and decodes the topics_json column. Refresh the source to populate the mapped fields. Empty values are omitted. A missing column or malformed mapped JSON is reported as a refresh error. Imported fields with names matching built-in source columns are excluded from custom resolution.
+
+When several values exist for a custom field, the source action uses the manual override first, then the mapped clipper value, then the accepted or extracted value for the currently indexed text. Pending suggestions stay in metadata review until accepted. Use metadata_values for filing or email automation and metadata_origins when provenance affects the action. The metadata dictionary can include evidence wrappers for reviewed or extracted values, so it works for inspecting the stored representation.

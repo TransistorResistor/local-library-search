@@ -10,11 +10,11 @@ import re
 from urllib.parse import urlsplit
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk,filedialog,messagebox
+from tkinter import ttk,filedialog,messagebox,simpledialog
 from tkinter.scrolledtext import ScrolledText
 from .store import Library
-from .source_actions import COPY_LINK, ClipboardLink, load_actions, source_context
-from .source_clipboard import copy_to_clipboard
+from .gui_sources import SourceActionsView
+from .gui_conversations import ConversationsView
 from .ingest import refresh
 from .model import validate_cache
 from .timing import complete_timing,format_timing
@@ -38,13 +38,13 @@ def open_source(source,options=None):
     os.startfile(str(path))
 
 
-class App:
+class App(SourceActionsView, ConversationsView):
     def __init__(self,root,config_path):
         self.root=root;self.path=Path(config_path).resolve();self.busy=False;self.closing=False
         self.jobs=queue.Queue();self.results=queue.Queue();self.cancel=threading.Event();self.model=None;self.model_key=None
         self.reranker=None;self.reranker_key=None
         self.manager=None;self.management_key=None;self.manual_searcher=None;self.active_steering=None
-        self.model_lease=None
+        self.model_session=None
         self.next_sync_check=time.monotonic()+15
         self.conversation=[];self.turns=[];self.conversation_turn=0;self.ask_active=False;self.reading_titles=[];self.reading_index=0;self.next_title_at=0
         self.stream_action='';self.stream_thinking='';self.conversation_library=None;self.conversation_evidence=None
@@ -144,8 +144,8 @@ class App:
         ttk.Label(preferences,text=f'Settings file: {self.path}',wraplength=760).pack(anchor='w')
         source_box=ttk.Frame(library_page);source_box.pack(fill='both',expand=True,pady=8)
         source_box.columnconfigure(0,weight=1);source_box.rowconfigure(0,weight=1)
-        self.source_tree=ttk.Treeview(source_box,columns=('name','type','path','snapshot'),show='headings',height=7,selectmode='browse')
-        for name,label,width in [('name','Collection',120),('type','Type',80),('path','Source path',480),('snapshot','Closed snapshot',120)]:
+        self.source_tree=ttk.Treeview(source_box,columns=('name','type','path','snapshot','policy','checked'),show='headings',height=7,selectmode='browse')
+        for name,label,width in [('name','Collection',120),('type','Type',80),('path','Source path',265),('snapshot','Snapshot',85),('policy','Refresh policy',155),('checked','Last successfully checked',165)]:
             self.source_tree.heading(name,text=label);self.source_tree.column(name,width=width)
         self.source_tree.grid(row=0,column=0,sticky='nsew')
         down=ttk.Scrollbar(source_box,orient='vertical',command=self.source_tree.yview);down.grid(row=0,column=1,sticky='ns')
@@ -157,6 +157,9 @@ class App:
         self.button(row,'Add webclipper DB…',lambda:self.add_source('clipper'),side='left',padx=5)
         self.button(row,'Stop updating selected',self.remove_source,side='left')
         self.button(row,'Toggle closed snapshot',self.toggle_snapshot,side='left',padx=5)
+        refresh_row=ttk.Frame(library_page);refresh_row.pack(fill='x',pady=4)
+        self.button(refresh_row,'Set refresh policy…',self.set_source_refresh_policy,side='left')
+        self.button(refresh_row,'Refresh selected source',self.refresh_selected_source,side='left',padx=5)
         ttk.Label(library_page,text='Closed snapshot is only for a stopped clipper. Live WAL/journal files are refused.',wraplength=760).pack(anchor='w',pady=4)
         model=ttk.LabelFrame(model_page,text='Inference model',padding=8);model.pack(fill='x',pady=8);model.columnconfigure(1,weight=1)
         cfg=self.raw.get('model',{})
@@ -219,7 +222,53 @@ class App:
 
     def draw_sources(self):
         self.source_tree.delete(*self.source_tree.get_children())
-        for i,s in enumerate(self.sources):self.source_tree.insert('', 'end',iid=str(i),values=(s['name'],s['type'],s['path'],'export' if s.get('network_mode')=='export' else 'yes' if s.get('closed_snapshot') or s.get('network_mode')=='closed_snapshot' else 'no'))
+        from contextlib import closing
+        from .ingest import last_source_refresh
+        from .metadata import database_path
+        from .sqlite_paths import connect_readonly
+        checked={}
+        try:
+            path=database_path(self.cfg())
+            if path.is_file():
+                with closing(connect_readonly(path, timeout=.25)) as db:
+                    for source in self.sources:
+                        resolved={**source,'path':str((self.path.parent/Path(source['path']).expanduser()).resolve())}
+                        checked[source['name']]=last_source_refresh(db,resolved)
+        except (ValueError, OSError, __import__('sqlite3').Error):
+            pass
+        for i,source in enumerate(self.sources):
+            policy=source.get('refresh_policy','every')
+            label={'every':'Every refresh','manual':'On demand','scheduled':f"Every {source.get('refresh_interval_hours')} h"}.get(policy,policy)
+            stamp=checked.get(source['name'])
+            last=time.strftime('%Y-%m-%d %H:%M',time.localtime(stamp)) if stamp is not None else '—'
+            snapshot='export' if source.get('network_mode')=='export' else 'yes' if source.get('closed_snapshot') or source.get('network_mode')=='closed_snapshot' else 'no'
+            self.source_tree.insert('', 'end',iid=str(i),values=(source['name'],source['type'],source['path'],snapshot,label,last))
+
+    def set_source_refresh_policy(self):
+        selected=self.source_tree.selection()
+        if not selected:return
+        source=self.sources[int(selected[0])]
+        policy=simpledialog.askstring('Refresh policy','Enter every, scheduled, or manual (on demand).',
+                                      initialvalue=source.get('refresh_policy','every'),parent=self.root)
+        if policy is None:return
+        policy=policy.strip().lower()
+        if policy not in ('every','scheduled','manual'):
+            messagebox.showerror('Refresh policy','Choose every, scheduled, or manual.',parent=self.root)
+            return
+        if policy=='scheduled':
+            hours=simpledialog.askfloat('Refresh interval','Hours between checks',
+                                        initialvalue=source.get('refresh_interval_hours',168),minvalue=.01,
+                                        maxvalue=87600,parent=self.root)
+            if hours is None:return
+            source['refresh_interval_hours']=hours
+        source['refresh_policy']=policy
+        self.draw_sources()
+        self.status.set('Save Settings to apply the refresh policy.')
+
+    def refresh_selected_source(self):
+        selected=self.source_tree.selection()
+        if selected:self.ingest(selected=[self.sources[int(selected[0])]['name']])
+
 
     def add_source(self,kind):
         path=filedialog.askdirectory(parent=self.root) if kind=='folder' else filedialog.askopenfilename(parent=self.root,filetypes=[('SQLite database','*.db *.sqlite *.sqlite3'),('All files','*')])
@@ -484,149 +533,6 @@ class App:
         self.chat.tag_configure(tag,elide=not hidden)
         return 'break'
 
-    def source_links(self,sources,widget=None,prefix='source-',evidence_result=None,heading=True):
-        if not sources:return
-        widget=widget or self.output
-        if heading:widget.insert('end','\n\nSources (hover for title, path and dates):\n')
-        displayed=set()
-        for source in sources:
-            if source['id'] in displayed:continue
-            displayed.add(source['id'])
-            tag=prefix+str(source['id']);label=f"[{source['id']}] {source['title']}"+(f" · PDF page {source['page']}" if type(source.get('page')) is int else '')
-            widget.insert('end',label+'\n',tag);widget.tag_configure(tag,foreground='#145da0',underline=True)
-            detail='\n'.join([source['title'],source['locator']]+[f'{k}: {source[k]}' for k in ('added_at','modified_at','published_at') if source.get(k)])
-            widget.tag_bind(tag,'<Enter>',lambda e,t=detail,w=widget:(w.configure(cursor='hand2'),self.hint(e,t)))
-            widget.tag_bind(tag,'<Leave>',lambda e,w=widget:(w.configure(cursor='xterm'),self.hide_hint()))
-            database = self.library_key[0] if self.library_key else None
-            widget.tag_bind(tag,'<Button-3>',lambda e,s=dict(source),db=database:self.source_actions_menu(e,s,db))
-            widget.tag_bind(tag,'<Button-1>',lambda e,s=dict(source),r=evidence_result:self.inspect_citation(s,r) if r is not None else self.open_link(s))
-
-    def search_source_menu(self, event):
-        if not self.result_is_current():
-            return
-        item=self.hits.get(self.tree.identify_row(event.y))
-        if item is None:
-            return
-        locations=item.get('locations')
-        source=dict(locations[0],id=locations[0]['source_id']) if locations else item
-        database=self.library_key[0] if self.library_key else None
-        return self.source_actions_menu(event,source,database)
-
-    def copy_source_text(self,value):
-        self.root.clipboard_clear()
-        self.root.clipboard_append(value)
-        self.status.set('Copied to clipboard')
-
-    def source_actions_menu(self, event, source, database):
-        self.hide_hint()
-        try:
-            context = source_context(source)
-        except ValueError:
-            return
-        previous = getattr(self, '_source_action_menu', None)
-        if previous is not None:
-            previous.destroy()
-        menu = self._source_action_menu = tk.Menu(self.root, tearoff=False)
-        menu.add_command(label='Open original',command=lambda:self.open_link(source))
-        if context.path is not None:
-            menu.add_command(label='Open containing folder',command=lambda:self.open_source_folder(context.path))
-            menu.add_command(label='Copy file path',command=lambda:self.copy_source_text(str(context.path)))
-        menu.add_command(label='View metadata',command=lambda:self.show_source_metadata(source,database))
-        menu.add_separator()
-        actions = [COPY_LINK]
-        filename = self.raw.get('source_actions_file')
-        if filename:
-            try:
-                actions.extend(load_actions(self.path.parent / filename))
-            except Exception as exc:
-                messagebox.showerror('Source actions', str(exc), parent=self.root)
-        for action in actions:
-            if context.kind in action.kinds:
-                menu.add_command(
-                    label=action.label,
-                    command=lambda selected=action: self.run_source_action(selected, source, database),
-                )
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
-
-    def open_source_folder(self,path):
-        try:
-            os.startfile(str(path.parent))
-        except OSError as error:
-            messagebox.showerror('Open containing folder',str(error),parent=self.root)
-
-    def show_source_metadata(self,source,database):
-        try:
-            context=source_context(source,database)
-            self.display_report({'metadata':context.metadata,'field_origins':context.metadata_origins})
-        except Exception as error:
-            messagebox.showerror('Source metadata',str(error),parent=self.root)
-
-    def run_source_action(self, action, source, database):
-        try:
-            context = source_context(source, database if action is not COPY_LINK else None)
-            result = action.callback(context)
-            if isinstance(result, ClipboardLink):
-                copy_to_clipboard(self.root, result)
-                self.status.set('Source link copied')
-            elif isinstance(result, str):
-                self.status.set(result)
-        except Exception as exc:
-            messagebox.showerror(action.label, str(exc), parent=self.root)
-
-    def inspect_citation(self,source,result):
-        from .evidence_viewer import show
-        show(self,source,result)
-
-    def save_conversation(self):
-        if not self.transcript:return
-        try:
-            self.session_id=self.conversation_store.save({'title':next((item['text'][:90] for item in self.transcript if item['speaker']=='You'),'Conversation'),
-                'library':self.conversation_library,'library_binding':list(self.library_origin()),'conversation':self.conversation,'transcript':self.transcript,
-                'turns':self.turns,'evidence':self.conversation_evidence,'last_attempt':self.last_attempt,'conversation_omitted':self.conversation_omitted},self.session_id)
-        except OSError as error:self.status.set('Answer kept in this window; conversation save failed: '+str(error))
-
-    def open_conversations(self):
-        if self.busy:return
-        window=tk.Toplevel(self.root);window.title('Saved conversations');window.geometry('680x420')
-        items=self.conversation_store.listing();listing=tk.Listbox(window);listing.pack(fill='both',expand=True,padx=12,pady=12)
-        for item in items:listing.insert('end',time.strftime('%Y-%m-%d %H:%M',time.localtime(item['updated_at']))+' · '+str(item['title']))
-        def load():
-            selected=listing.curselection()
-            if not selected:return
-            try:
-                value=self.conversation_store.load(items[selected[0]]['id'])
-                if value.get('library_binding')!=list(self.library_origin()):raise ValueError('Choose this conversation’s library in Settings before resuming it.')
-                self.new_conversation();self.session_id=value['id'];self.conversation=value['conversation'];self.conversation_library=value['library'];self.turns=value['turns'];self.conversation_evidence=value.get('evidence');self.last_attempt=value.get('last_attempt');self.conversation_omitted=value.get('conversation_omitted',0)
-                self.conversation_turn=max([item.get('turn_id',0) for item in value['transcript']]+[0])
-                for item in value['transcript']:
-                    self.question_serial+=1;result=next((turn['result'] for turn in self.turns if turn.get('turn_id')==item.get('turn_id')),None) if item['speaker']=='Assistant' else None
-                    self.append_chat(item['speaker'],item['text'],item.get('sources',[]),result or {} if item['speaker']=='Assistant' else None,record=False)
-                self.transcript=value['transcript'];self.trace_selector.configure(values=['Current turn']+[turn['label'] for turn in self.turns]);self.retry_button.configure(state='normal' if self.last_attempt and self.last_attempt.get('failed') else 'disabled')
-                self.chat_status.set('Conversation restored. Previous excerpts will be checked again before reuse.');self.tabs.select(self.ask_tab);window.destroy()
-            except (OSError,ValueError,KeyError,TypeError) as error:messagebox.showerror('Saved conversation',str(error),parent=window)
-        ttk.Button(window,text='Open selected conversation',command=load).pack(pady=(0,12))
-
-    def copy_answer(self):
-        answer=next((item for item in reversed(self.transcript) if item['speaker']=='Assistant'),None)
-        if answer:
-            from .conversations import export_text
-            self.root.clipboard_clear();self.root.clipboard_append(export_text([answer]));self.status.set('Last answer and source links copied.')
-
-    def export_conversation(self):
-        if not self.transcript:return
-        path=filedialog.asksaveasfilename(parent=self.root,defaultextension='.md',filetypes=[('Markdown','*.md'),('Text','*.txt')])
-        if path:
-            from .conversations import export_text
-            try:Path(path).write_text(export_text(self.transcript),'utf-8');self.status.set('Conversation exported.')
-            except OSError as error:messagebox.showerror('Export conversation',str(error),parent=self.root)
-
-    def retry_question(self):
-        if self.busy or not self.last_attempt or not self.last_attempt.get('failed'):return
-        self.conversation=list(self.last_attempt['prior']);self.conversation_evidence=self.last_attempt.get('evidence');self.question.set(self.last_attempt['question']);self.question_model()
-
     def open_link(self,source):
         self.hide_hint()
         try:
@@ -878,7 +784,7 @@ class App:
             self.submit(background_sync,sync_finished,inference=True)
         self.root.after(80,self.poll)
 
-    def ingest(self,automatic=False):
+    def ingest(self,automatic=False,selected=None):
         if self.busy:return
         if not automatic and not self.ensure_active():return
         if not automatic:self.tabs.select(self.search_tab)
@@ -886,12 +792,13 @@ class App:
         def work():
             self.ingest_progress({'type':'ingest_progress','collection':'library','phase':'Opening database','current':config['database'],
                                   'processed':0,'total':None,'stats':{},'elapsed_seconds':0,'source_count':len(config['sources'])})
-            return refresh(self.get_library(config),config,on_progress=self.ingest_progress,cancel_event=self.cancel)
+            return refresh(self.get_library(config),config,on_progress=self.ingest_progress,cancel_event=self.cancel,selected=selected)
         self.next_refresh=time.monotonic()+max(10,int(self.raw.get('refresh_seconds',0)))
         self.ingesting=True
         with self.ingest_lock:self.ingest_latest=None
         self.ingest_bar.configure(mode='indeterminate');self.ingest_bar.start(80)
         def show(reports):
+            self.draw_sources()
             self.clear_search_state()
             count=sum(r.get('processed',r.get('indexed',0)+r.get('skipped',0)+r.get('errors',0)) for r in reports)
             errors=sum(r.get('errors',0)+len(r.get('scan_errors',[]))+('error' in r) for r in reports)
@@ -1044,19 +951,20 @@ class App:
         key=json.dumps(config['model'],sort_keys=True)
         if key!=self.model_key:
             self.unload()
-            from .model_session import open_model
+            from .model_session import ModelSession
             self.emit({'type':'phase','text':'Loading model'})
-            self.model,self.model_lease,self.last_load_seconds=open_model(config['model'])
+            self.model_session=ModelSession(config['model'])
+            self.model=self.model_session.model
+            self.last_load_seconds=self.model_session.load_seconds
             self.model_key=key
         else:self.last_load_seconds=0
         self.model.cancel_event=self.cancel;return self.model
 
     def unload(self):
-        from .model_session import close_model
-        model, lease = self.model, self.model_lease
-        self.model = self.model_lease = self.model_key = None
+        session=self.model_session
+        self.model = self.model_session = self.model_key = None
         try:
-            close_model(model, lease)
+            if session is not None:session.close()
         finally:
             self.unload_reranker()
         return {'model':'unloaded'}
@@ -1109,7 +1017,7 @@ class App:
             clock['load_seconds']=time.perf_counter()-started
             started=time.perf_counter();library=self.get_library(config)
             clock['library_seconds']=time.perf_counter()-started
-            result=ask(library,model,question,on_event=self.emit,prompts_file=config.get('prompts_file'),reranker=self.loaded_reranker(config),note_tokens=config.get('agent_options',{}).get('note_tokens',6000),effort=config.get('agent_options',{}).get('effort','legacy'),steering=steering,conversation_history=prior,prior_evidence=prior_evidence,first_turn_json=config.get('agent_options',{}).get('first_turn_json',False),repair_invalid_json=config.get('agent_options',{}).get('repair_invalid_json',True))
+            result=ask(library,model,question,on_event=self.emit,prompts_file=config.get('prompts_file'),reranker=self.loaded_reranker(config),note_tokens=config.get('agent_options',{}).get('note_tokens',6000),effort=config.get('agent_options',{}).get('effort','legacy'),steering=steering,conversation_history=prior,prior_evidence=prior_evidence,first_turn_json=config.get('agent_options',{}).get('first_turn_json',False),repair_invalid_json=config.get('agent_options',{}).get('repair_invalid_json',True),tool_output_tokens=config.get('agent_options',{}).get('tool_output_tokens'))
             result['timings']['load_seconds']=clock['load_seconds']
             trace=library.path.parent/'last-gui-search.json';clock['trace']=trace
             with self.trace_lock:trace.write_text(json.dumps(result,ensure_ascii=False,indent=2),'utf-8')

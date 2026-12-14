@@ -152,7 +152,7 @@ def ingest_folder(library,config,extractor=extract_isolated,on_progress=None,on_
     try:pdf_version=importlib.metadata.version('pypdf')
     except importlib.metadata.PackageNotFoundError:pdf_version='unavailable'
     policy=sha(json.dumps([EXTRACT_VERSION,pdf_version,options],sort_keys=True))
-    seen=set();scan_errors=inventory.scan_errors;stats=dict(collection=collection,hashed=0,extracted=0,cached=0,indexed=0,skipped=0,errors=0,removed=0)
+    seen=set();scan_errors=inventory.scan_errors;stats=dict(collection=collection,hashed=0,extracted=0,cached=0,unchanged=0,indexed=0,skipped=0,errors=0,removed=0)
     progress=Progress(collection,stats,on_progress,total=inventory.count);progress.emit('Starting',root,force=True)
     def failure(path,reason,kind='ERROR'):
         if on_failure:on_failure(collection,path,reason,kind)
@@ -170,6 +170,16 @@ def ingest_folder(library,config,extractor=extract_isolated,on_progress=None,on_
                 if stat.st_size>config.get('max_file_mb',200)*1024*1024:
                     with library.db:library.put(collection,key,path.stem,str(path),[],modified_at=modified,added_at=created,added_basis='filesystem_creation' if created else None,status='skipped',detail={'reason':'file size limit exceeded'})
                     stats['skipped']+=1;completed=True;failure(path,'file size limit exceeded','SKIPPED');continue
+                signature=[str(path),stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns,policy]
+                if config.get('refresh_mode','quick')=='quick':
+                    previous=library.previous(collection,key)
+                    if previous and previous['status']=='indexed':
+                        detail=json.loads(previous['detail'])
+                        if detail.get('file_signature')==signature and not detail.get('refresh_error'):
+                            stats['unchanged']+=1
+                            stats['indexed']+=1
+                            completed=True
+                            continue
                 progress.emit('Hashing',path,force=True)
                 h=file_hash(path,cancel_event);stats['hashed']+=1
                 cached=library.db.execute('SELECT result FROM extraction_cache WHERE byte_hash=? AND policy=?',(h,policy)).fetchone()
@@ -185,7 +195,7 @@ def ingest_folder(library,config,extractor=extract_isolated,on_progress=None,on_
                     if not cached:library.db.execute('INSERT OR REPLACE INTO extraction_cache VALUES(?,?,?)',(h,policy,json.dumps(result,ensure_ascii=False)))
                     library.put(collection,key,result.get('title') or path.stem,str(path),result['segments'],byte_hash=h,
                         added_at=created,added_basis='filesystem_creation' if created else None,modified_at=modified,status=status,
-                        detail={k:v for k,v in result.items() if k not in ('segments','title')})
+                        detail={**{k:v for k,v in result.items() if k not in ('segments','title')},'file_signature':signature})
                 stats[status]+=1
                 completed=True
                 if status=='skipped':failure(path,result.get('reason') or 'no accepted text','SKIPPED')
@@ -196,8 +206,17 @@ def ingest_folder(library,config,extractor=extract_isolated,on_progress=None,on_
             except Exception as error:
                 stats['errors']+=1
                 failure(path,error)
-                # Do not serve stale content after a known failed update.
-                with library.db:library.put(collection,key,path.stem,str(path),[],status='error',added_at=created,added_basis='filesystem_creation' if created else None,modified_at=modified,detail={'reason':str(error)[:1000]})
+                previous=library.previous(collection,key)
+                with library.db:
+                    if previous and previous['doc_id'] is not None:
+                        detail=json.loads(previous['detail'])
+                        detail['refresh_error']=str(error)[:1000]
+                        library.db.execute('UPDATE sources SET detail=? WHERE id=?',
+                                           (json.dumps(detail,ensure_ascii=False),previous['id']))
+                    else:
+                        library.put(collection,key,path.stem,str(path),[],status='error',
+                                    added_at=created,added_basis='filesystem_creation' if created else None,
+                                    modified_at=modified,detail={'reason':str(error)[:1000]})
                 completed=True
             finally:
                 if completed:progress.processed+=1
@@ -334,10 +353,13 @@ def discover_clipper(library,config,inventory,on_progress=None,cancel_event=None
                 raise ValueError('Mapped clipper columns do not exist: ' + ', '.join(sorted(missing)))
             wanted.extend(sorted(mapped_columns - set(wanted)))
             selection=','.join('"'+c.replace('"','""')+'"' if c in columns else 'NULL AS "'+c+'"' for c in wanted)
+            from .attachments import pdf_references
+            attachments=pdf_references(source)
             stage='reading clip rows'
             for row in source.execute('SELECT '+selection+' FROM clips ORDER BY id'):
                 check_cancel(cancel_event)
                 clip = dict(row)
+                clip['attachments'] = attachments.get(clip['id'], [])
                 clip['imported_metadata'] = mapped_clip_metadata(clip, mapping)
                 inventory.add(clip)
                 if on_progress:on_progress(path,inventory.count)
@@ -386,12 +408,15 @@ def ingest_clipper(library,config,on_progress=None,on_failure=None,inventory=Non
                 key=str(row['id']);seen.add(key)
                 progress.emit('Processing clip (commit pending)',str(path)+'#clip='+key,force=True)
                 text=clip_text(row)
+                if not text.strip() and row.get('attachments'):
+                    text=' '.join([row['title'] or '', *(item['filename'] or '' for item in row['attachments'])]).strip() or 'PDF attachment'
                 status='indexed' if text.strip() else 'skipped'
                 library.put(collection,key,row['title'] or '',row['canonical_url'] or row['url'] or str(path)+'#clip='+key,
                     [{'text':text,'page':None}] if text else [],byte_hash=sha(text),
                     added_at=date(row['captured_at']),added_basis='clipper_captured_at',
                     published_at=date(row['date_published_norm']),date_precision=row['date_precision'],status=status,
                     detail={'source_database':str(path),'clip_id':row['id'],
+                            'attachments':row.get('attachments', []),
                             'imported_metadata':row.get('imported_metadata', {}),'reason':'no stored text; PDF attachments are not implicitly extracted' if not text else None})
                 stats[status]+=1
                 if status=='skipped' and on_failure:on_failure(collection,str(path)+'#clip='+key,'no stored text; PDF attachments are not implicitly extracted','SKIPPED')
@@ -407,7 +432,52 @@ def ingest_clipper(library,config,on_progress=None,on_failure=None,inventory=Non
     return stats
 
 
-def refresh(library,config,on_progress=None,cancel_event=None):
+def refresh_key(source):
+    identity=[source['name'],source['type'],str(Path(source['path']).expanduser().resolve())]
+    return 'last_refresh:'+sha(json.dumps(identity,ensure_ascii=False))
+
+
+def last_source_refresh(db, source):
+    row=db.execute('SELECT value FROM settings WHERE key=?',(refresh_key(source),)).fetchone()
+    return float(row[0]) if row else None
+
+
+def refresh(library,config,on_progress=None,cancel_event=None,*,selected=None,force=False):
+    sources=config['sources']
+    if selected is not None:
+        sources=[source for source in sources if source['name'] in selected]
+        if set(selected)-{source['name'] for source in sources}:
+            raise ValueError('Selected refresh source is missing from the saved configuration')
+    due=[]
+    reports=[]
+    by_name={source['name']:source for source in sources}
+    now=time.time()
+    for source in sources:
+        policy=source.get('refresh_policy','every')
+        last=last_source_refresh(library.db,source)
+        if force or selected is not None or policy=='every' or (
+                policy=='scheduled' and (last is None or now-last>=source['refresh_interval_hours']*3600)):
+            due.append(source)
+        else:
+            reports.append({'collection':source['name'],'processed':0,
+                            'refresh_status':'skipped_by_policy','last_checked':last})
+    if due:
+        reports.extend(_refresh_sources(library,{**config,'sources':due},on_progress,cancel_event))
+    for report in reports:
+        source=by_name.get(report['collection'])
+        if source is None or report.get('refresh_status')=='skipped_by_policy':
+            continue
+        if not any(report.get(key) for key in ('error','errors','scan_errors','cancelled')):
+            checked=time.time()
+            with library.db:
+                library.db.execute('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)',
+                                   (refresh_key(source),str(checked)))
+        report['last_checked']=last_source_refresh(library.db,source)
+    order={source['name']:index for index,source in enumerate(sources)}
+    return sorted(reports,key=lambda report:order.get(report['collection'],len(order)))
+
+
+def _refresh_sources(library,config,on_progress=None,cancel_event=None):
     reports=[];manifests=[];started=time.monotonic();found=0;processed=0;frozen_total=None
     log=FailureLog(library.path.parent/'ingestion.log')
     def emit(phase,current=None,index=0,total=None,stats=None):

@@ -200,27 +200,53 @@ class Library:
         if source_kind not in (None,'pdf','webclip'):
             raise ValueError('Unknown source type')
         if source_kind == 'webclip':
-            where += " AND s.added_basis='clipper_captured_at'"
+            where += " AND (s.added_basis='clipper_captured_at' OR json_extract(s.detail,'$.clip_id') IS NOT NULL)"
         elif source_kind == 'pdf':
-            where += " AND s.added_basis IS NOT 'clipper_captured_at' AND lower(s.locator) LIKE '%.pdf'"
+            where += " AND s.added_basis IS NOT 'clipper_captured_at' AND json_extract(s.detail,'$.clip_id') IS NULL AND lower(s.locator) LIKE '%.pdf'"
         base=f'''FROM passage_fts JOIN passages p ON p.id=passage_fts.rowid
         WHERE passage_fts MATCH ? AND EXISTS(SELECT 1 FROM locations l JOIN sources s ON s.doc_id=l.doc_id
         WHERE l.passage_id=p.id AND {where})'''
         count=self.db.execute('SELECT count(*) '+base,[query]+params).fetchone()[0] if exact_count else None
         counted=time.perf_counter()
         date_expr=f'(SELECT max(s.{date_field}) FROM locations l JOIN sources s ON s.doc_id=l.doc_id WHERE l.passage_id=p.id AND {where})'
-        # SELECT placeholders precede WHERE placeholders.
         order='newest DESC,rank,p.id' if sort=='newest' else 'rank,p.id'
-        rows=self.db.execute(f"SELECT p.id,p.text,bm25(passage_fts) AS rank,{date_expr} AS newest "+base+f' ORDER BY {order} LIMIT ? OFFSET ?',params+[query]+params+[limit+1,offset]).fetchall()
-        has_more=len(rows)>limit;rows=rows[:limit];ranked=time.perf_counter()
+        selected_date=f',{date_expr} AS newest' if sort=='newest' else ''
+        ranking_params=(params if selected_date else [])+[query]+params+[limit+1,offset]
+        rows=self.db.execute(
+            f"SELECT p.id,p.text,bm25(passage_fts) AS rank{selected_date} "+base+
+            f' ORDER BY {order} LIMIT ? OFFSET ?',ranking_params).fetchall()
+        has_more=len(rows)>limit
+        rows=rows[:limit]
+        ranked=time.perf_counter()
+        locations={}
+        if rows:
+            ids=[row['id'] for row in rows]
+            placeholders=','.join('?' for _ in ids)
+            for row in self.db.execute(f"""
+                WITH matched AS (
+                    SELECT l.passage_id,l.doc_id,l.page,l.start_char,l.end_char,
+                           s.id AS source_id,s.title,s.locator,s.added_at,s.added_basis,
+                           s.modified_at,s.published_at,s.date_precision,s.collection,
+                           json_extract(s.detail,'$.refresh_error') AS refresh_error,
+                           count(*) OVER (PARTITION BY l.passage_id) AS location_count,
+                           row_number() OVER (PARTITION BY l.passage_id
+                               ORDER BY s.{date_field} DESC,s.id,l.start_char) AS position
+                    FROM locations l JOIN sources s ON s.doc_id=l.doc_id
+                    WHERE l.passage_id IN ({placeholders}) AND {where}
+                )
+                SELECT * FROM matched WHERE position<=20 ORDER BY passage_id,position
+                """,ids+params):
+                item=dict(row)
+                passage=item.pop('passage_id')
+                total=item.pop('location_count')
+                item.pop('position')
+                locations.setdefault(passage,(total,[]))[1].append(item)
         hits=[]
-        for r in rows:
-            locs=self.db.execute(f'''SELECT DISTINCT l.doc_id,l.page,l.start_char,l.end_char,s.id AS source_id,s.title,s.locator,
-              s.added_at,s.added_basis,s.modified_at,s.published_at,s.date_precision,s.collection
-              FROM locations l JOIN sources s ON s.doc_id=l.doc_id WHERE l.passage_id=? AND {where}
-              ORDER BY s.{date_field} DESC,s.id LIMIT 20''',[r['id']]+params).fetchall()
-            total=self.db.execute(f'SELECT count(*) FROM locations l JOIN sources s ON s.doc_id=l.doc_id WHERE l.passage_id=? AND {where}',[r['id']]+params).fetchone()[0]
-            hits.append(dict(passage_id=r['id'],text=r['text'],rank=r['rank'],newest=r['newest'],locations=[dict(x) for x in locs],location_count=total))
+        for row in rows:
+            total,locs=locations.get(row['id'],(0,[]))
+            newest=row['newest'] if selected_date else (locs[0][date_field] if locs else None)
+            hits.append(dict(passage_id=row['id'],text=row['text'],rank=row['rank'],
+                             newest=newest,locations=locs,location_count=total))
         return dict(query=query,total_unique_passages=count,results=hits,next_offset=offset+len(hits) if has_more else None,
                     timings=dict(count_seconds=counted-started,rank_seconds=ranked-counted,metadata_seconds=time.perf_counter()-ranked,total_seconds=time.perf_counter()-started),
                     date_field=date_field,date_note='Date added/captured is not publication date. Missing dates are excluded by date filters.')

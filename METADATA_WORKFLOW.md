@@ -2,7 +2,7 @@
 
 Metadata is a separate local sidecar. It reads indexed text, writes only the search library's metadata tables and leaves source PDFs/clipper databases unchanged. The workflow supports custom fields/prompts, random trials, JSON recovery, migration, reviewed writes and resumable queued jobs.
 
-Use the same configuration file as the desktop app. The examples below use `local-search.json`. Extraction uses the backend saved under **Settings → Local model**. If you choose a server, the worker sends the extraction instructions and selected excerpts to that endpoint. [Server setup](README.md#connecting-to-an-inference-server)
+Use the same configuration file as the desktop app. The examples below use `local-search.json`. Extraction uses the backend saved under **Settings → Local model**. If you choose a server, the worker sends the extraction instructions and selected excerpts to that endpoint. [Server setup](LOCAL_SEARCH_README.md#connecting-to-an-inference-server)
 
 ## 1. Define fields and prompts
 
@@ -14,7 +14,7 @@ python -m local_search.metadata profile --profile metadata-profile.json
 
 Supported types: string, number, integer, boolean, date, string_list, date_list and interval_list. String fields/lists can have allowed `enum` values. Dates preserve year/month/day precision; cutoff dates and reporting intervals carry scopes. Generated keywords are labelled suggestions. The starter profile requires quoted evidence for its factual fields. `auto_accept` is initially false in the starter; literal quote matching does not establish correct interpretation.
 
-If a web clipper already stores a value in a custom column, map that column in the clipper source config and refresh the library to import it. The mapping applies to new and existing clips and uses no model inference. See [Importing custom web clip fields](README.md#importing-custom-web-clip-fields) for the mapping syntax and how source hooks read imported values.
+If a web clipper already stores a value in a custom column, map that column in the clipper source config and refresh the library to import it. The mapping applies to new and existing clips and uses no model inference. See [Importing custom web clip fields](LOCAL_SEARCH_README.md#importing-custom-web-clip-fields) for the mapping syntax and how source hooks read imported values.
 
 ### Auto-accept and manual review
 
@@ -100,7 +100,9 @@ The equivalent single command processes all eligible sources. Add `--limit 20` f
 python -m local_search.metadata --config local-search.json backfill --profile metadata-profile.json
 ```
 
-Matching pending backfills resume automatically. Other queued profiles keep their saved settings and can be processed with **Run queued batch**. The separate queue commands below are for staging work for later.
+Matching pending backfills resume automatically. A stale job becomes eligible again when the same source identity, indexed text and profile return. The summary reports eligible, covered and deferred sources alongside job counts. Queued runs allow one active worker per library. If the inference server fails, correct the connection and rerun the batch to resume the pending job.
+
+If PDF refresh reports an extraction error, the last indexed text remains searchable and the matched source carries a refresh warning. A successful refresh clears the warning. Other queued profiles keep their saved settings and can be processed with **Run queued batch**. The separate queue commands below are for staging work for later.
 
 Preview a collection backfill, then apply it.
 
@@ -184,3 +186,18 @@ Backup chooses a new local output file and does not overwrite an existing file. 
 Reports, model/source paths and raw excerpts are private local artifacts. Generic code/profile examples are publishable; actual field configurations, selections, libraries and reports are excluded from the source release.
 
 Extracted dates are now stored as metadata. The derived Information date search option and relevance/recency experiments remain separate roadmap work.
+
+
+## Extraction report detail
+
+Set the top-level configuration key **metadata_report_retention** to one of these values.
+
+| Value | Report contents |
+| --- | --- |
+| compact | Field values, excerpts, validation issues, provenance and attempt timings |
+| standard | Compact contents plus the final raw response |
+| diagnostic | Full per-attempt prompts and responses, the default for compatibility |
+
+All modes retain the excerpts needed to apply a dry-run report. The setting applies to newly generated reports. Database review records and run history keep their existing detail.
+
+Local GGUF extraction caches the model's SHA-256 using its path and file attributes. Set the top-level **verify_model_fingerprint** to true to hash the entire file on each metadata model load.

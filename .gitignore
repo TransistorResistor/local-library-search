@@ -10,6 +10,10 @@
 !/LOCAL_SEARCH_NEXT_IMPLEMENTATION_PLAN.md
 !/LOCAL_SEARCH_NEW_CONTROLS.md
 !/METADATA_WORKFLOW.md
+!/LOCAL_SEARCH_ROADMAP.md
+!/tests/
+!/tests/test_local_search_inference_server.py
+!/tests/test_local_search_phase_one.py
 !/metadata-profile.example.json
 !/prompts.txt
 !/LICENSE
