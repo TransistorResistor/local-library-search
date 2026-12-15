@@ -12,7 +12,8 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk,filedialog,messagebox,simpledialog
 from tkinter.scrolledtext import ScrolledText
-from .store import Library
+from .library_session import LibrarySession
+from .search import SearchSession
 from .gui_sources import SourceActionsView
 from .gui_conversations import ConversationsView
 from .ingest import refresh
@@ -43,7 +44,7 @@ class App(SourceActionsView, ConversationsView):
         self.root=root;self.path=Path(config_path).resolve();self.busy=False;self.closing=False
         self.jobs=queue.Queue();self.results=queue.Queue();self.cancel=threading.Event();self.model=None;self.model_key=None
         self.reranker=None;self.reranker_key=None
-        self.manager=None;self.management_key=None;self.manual_searcher=None;self.active_steering=None
+        self.library_session=LibrarySession();self.manual_searcher=None;self.active_steering=None
         self.model_session=None
         self.next_sync_check=time.monotonic()+15
         self.conversation=[];self.turns=[];self.conversation_turn=0;self.ask_active=False;self.reading_titles=[];self.reading_index=0;self.next_title_at=0
@@ -51,10 +52,10 @@ class App(SourceActionsView, ConversationsView):
         self.result_origin=None;self.result_versions={};self.last_attempt=None;self.transcript=[];self.session_id=None;self.conversation_omitted=0
         from .display_stream import DisplayStream
         self.display_stream=DisplayStream()
-        self.events=queue.Queue(maxsize=256);self.library=None;self.library_key=None;self.tooltip=None
+        self.events=queue.Queue(maxsize=256);self.tooltip=None
         self.trace_lock=threading.Lock();self.question_serial=0
         self.ingest_lock=threading.Lock();self.ingest_latest=None;self.ingesting=False
-        root.title('Local Library Search');root.geometry('1100x780');root.minsize(860,650)
+        root.title('Local Library Search (Experimental)');root.geometry('1100x780');root.minsize(860,650)
         self.status=tk.StringVar(value='Choose sources and a model, save settings, then refresh the index.');self.next_refresh=time.monotonic()
         self.vars={};self.sources=[];self.hits={};self.controls=[];self.next_offset=None;self.open_doc=None;self.next_char=None
         if self.path.exists():self.raw=json.loads(self.path.read_text('utf-8'))
@@ -540,28 +541,22 @@ class App(SourceActionsView, ConversationsView):
             if result and result.get('fallback'):self.status.set('Opened normally: '+result['fallback'])
         except Exception as error:messagebox.showerror('Open source',str(error),parent=self.root)
 
-    def get_library(self,config):
-        from .sqlite_paths import network_path
-        managed=config.get('library_sync',{}).get('enabled',False) or network_path(config['database'])
-        management_key=(config['database'],config.get('library_sync',{}).get('local_root')) if managed else None
-        if management_key!=self.management_key:
-            if self.library:self.library.close();self.library=None;self.library_key=None
-            if self.manager:self.manager.close();self.manager=None
-            self.management_key=None;self.manual_searcher=None
-        if managed and self.manager is None:
-            from .library_management import ManagedLibrary
-            self.manager=ManagedLibrary(config['database'],root=config.get('library_sync',{}).get('local_root'),source_paths=[s['path'] for s in config['sources']])
-            self.management_key=management_key
-        path=str(self.manager.path) if self.manager else config['database']
-        key=(path,int(config.get('database_options',{}).get('cache_mb',32)))
-        if key!=self.library_key:
-            if self.library:self.library.close()
-            self.library=None;self.library_key=None
-            self.library=Library(key[0],cache_mb=key[1]);self.library_key=key
-            self.manual_searcher=None
-        state=self.manager.status() if self.manager else None
-        self.emit({'type':'library_state','state':state,'local_path':str(self.library.path)})
-        return self.library
+    @property
+    def manager(self):
+        return self.library_session.manager
+
+    @property
+    def library_key(self):
+        return self.library_session.library_key
+
+    def get_library(self, config):
+        previous = self.library_session.library
+        library = self.library_session.open(config)
+        if library is not previous:
+            self.manual_searcher = None
+        state = self.manager.status() if self.manager else None
+        self.emit({'type': 'library_state', 'state': state, 'local_path': str(library.path)})
+        return library
 
     def show_library_state(self,state,local_path=None):
         if not state:self.sync_summary.set('Local library · network sync off');return
@@ -623,7 +618,7 @@ class App(SourceActionsView, ConversationsView):
         def work():
             self.get_library(config)
             if not self.manager:raise ValueError('Enable AppData working copy first')
-            if self.library:self.library.close();self.library=None;self.library_key=None
+            self.library_session.close_library()
             self.manual_searcher=None
             return self.manager.adopt_published(preserve_pending=True)
         def show(result):
@@ -674,8 +669,7 @@ class App(SourceActionsView, ConversationsView):
             except Exception as exc:result=None;error=str(exc)
             if self.closing:
                 self.unload()
-                if self.library:self.library.close();self.library=None
-                if self.manager:self.manager.close();self.manager=None
+                self.library_session.close()
             self.results.put((result,error,callback))
 
     def poll(self):
@@ -841,18 +835,16 @@ class App(SourceActionsView, ConversationsView):
         def work():
             started=time.perf_counter();lib=self.get_library(config);opened=time.perf_counter()
             arguments=dict(options);relevance=arguments.pop('_relevance_question')
-            if relevance:
-                from .rerank import QuestionSearch
-                if not offset or self.manual_searcher is None:
-                    ranker=self.loaded_reranker(config)
-                    if ranker is None:raise ValueError('Enable a reranker in Settings to rank results for a question, or clear the relevance question for ordinary FTS5')
-                    self.manual_searcher=QuestionSearch(lib,ranker,relevance,self.cancel,self.emit)
-                before_fts=self.manual_searcher.fts_seconds;before_rank=self.manual_searcher.rerank_seconds
-                result=self.manual_searcher.search(query=query,relevance_query=relevance,**arguments)
-                result['timings']={'fts_seconds':self.manual_searcher.fts_seconds-before_fts,'rerank_seconds':self.manual_searcher.rerank_seconds-before_rank}
-                result['reranking_trace']=self.manual_searcher.trace
-            else:
-                self.manual_searcher=None;result=lib.search(query,**arguments)
+            if offset and self.manual_searcher is None:
+                raise ValueError('Library changed. Run the search again to get a fresh first page.')
+            if not offset:
+                ranker = self.loaded_reranker(config) if relevance else None
+                if relevance and ranker is None:
+                    raise ValueError('Enable a reranker in Settings or clear the relevance question')
+                self.manual_searcher = SearchSession(lib, ranker, relevance, self.cancel, self.emit)
+            result = self.manual_searcher.search(query=query, **arguments)
+            if self.manual_searcher.ranked:
+                result['reranking_trace'] = self.manual_searcher.trace
             result['document_versions']=self.capture_documents(lib,[loc.get('doc_id') for hit in result['results'] for loc in hit.get('locations',[])])
             result['timings'].update(queue_seconds=started-submitted,connection_seconds=opened-started)
             return result
@@ -878,7 +870,7 @@ class App(SourceActionsView, ConversationsView):
                     self.tree.selection_set(children[0]);self.tree.focus(children[0])
                 else:
                     self.show('No matching passages.')
-            self.search_diagnostics={key:result.get(key) for key in ('query','date_note','timings','rerank')}
+            self.search_diagnostics={key:result.get(key) for key in ('query','date_note','timings','rerank','search_diagnostics')}
             result['timings']['render_seconds']=time.perf_counter()-render_started
             self.metrics.set('Search: '+', '.join(f"{k.removesuffix('_seconds')} {v*1000:.1f}ms" for k,v in result['timings'].items()))
         self.submit(work,show)

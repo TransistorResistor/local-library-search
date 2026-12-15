@@ -6,7 +6,7 @@ def compact(value):
     def walk(item):
         if isinstance(item,list):return [walk(child) for child in item]
         if not isinstance(item,dict):return item
-        omitted={'timings','rank','rerank_score','locator','detail','added_basis'}
+        omitted={'timings','rank','rerank_score','locator','detail','added_basis','search_diagnostics'}
         result={key:walk(child) for key,child in item.items() if key not in omitted and child is not None}
         for field,id_key in (('locations','source_id'),('sources','id')):
             if field not in result:continue

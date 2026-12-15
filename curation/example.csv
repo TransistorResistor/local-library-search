@@ -1,0 +1,5 @@
+action,find,replacement
+drop,General,
+map,AI,Artificial intelligence
+map,A.I.,Artificial intelligence
+replace,normalization,normalisation

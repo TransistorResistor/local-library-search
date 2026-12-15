@@ -342,6 +342,8 @@ def discover_clipper(library,config,inventory,on_progress=None,cancel_event=None
     try:
         with clipper_connection(path,config.get('closed_snapshot',False),library.path.parent,config.get('network_mode'),cancel_event) as source:
             source.row_factory=sqlite3.Row;stage='reading clips schema'
+            if not source.in_transaction:
+                source.execute('BEGIN')
             columns={r[1] for r in source.execute('PRAGMA table_info(clips)')}
             if not {'id','title','captured_at'}<=columns or not {'content_text','content_html'}&columns:
                 raise ValueError('Unsupported clipper schema; expected clips(id,title,captured_at,content_text/content_html)')
@@ -355,12 +357,21 @@ def discover_clipper(library,config,inventory,on_progress=None,cancel_event=None
             selection=','.join('"'+c.replace('"','""')+'"' if c in columns else 'NULL AS "'+c+'"' for c in wanted)
             from .attachments import pdf_references
             attachments=pdf_references(source)
+            tags = {}
+            tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if {'clip_tags', 'tags'} <= tables and 'tags' not in mapping:
+                for clip_id, name in source.execute("""SELECT ct.clip_id,t.name FROM clip_tags ct
+                    JOIN tags t ON t.id=ct.tag_id ORDER BY ct.clip_id,t.name"""):
+                    check_cancel(cancel_event)
+                    tags.setdefault(clip_id, []).append(name)
             stage='reading clip rows'
             for row in source.execute('SELECT '+selection+' FROM clips ORDER BY id'):
                 check_cancel(cancel_event)
                 clip = dict(row)
                 clip['attachments'] = attachments.get(clip['id'], [])
                 clip['imported_metadata'] = mapped_clip_metadata(clip, mapping)
+                if clip['id'] in tags:
+                    clip['imported_metadata']['tags'] = tags[clip['id']]
                 inventory.add(clip)
                 if on_progress:on_progress(path,inventory.count)
     except RefreshCancelled:raise

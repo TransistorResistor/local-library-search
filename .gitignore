@@ -2,6 +2,11 @@
 *
 !/.gitignore
 !/README.md
+!/EXPERIMENT.md
+!/curation/
+!/curation/README.md
+!/curation/curate.py
+!/curation/example.csv
 !/demo_metadata_extraction.py
 !/METADATA_DEMO_README.md
 !/LOCAL_SEARCH_TOOL_GUIDE.md

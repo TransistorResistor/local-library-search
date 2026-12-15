@@ -1,14 +1,12 @@
 """Optional bounded cross-encoder scoring, isolated from GGUF inference."""
-import copy
 from dataclasses import dataclass,asdict
-import json
 import math
 import multiprocessing
 import os
 from pathlib import Path
 import re
 import time
-from .query import normalise_search
+from .search import SearchSession as QuestionSearch
 
 
 @dataclass(frozen=True)
@@ -126,65 +124,3 @@ reranking. Newest-first also bypasses reranking. relevance_query optionally supp
 natural-language relevance question; otherwise the original user question is used.
 Scores measure estimated relevance, not factual correctness, freshness or probability.
 '''
-
-
-class QuestionSearch:
-    def __init__(self,library,reranker,question,cancel_event=None,on_event=None):
-        self.library=library;self.reranker=reranker;self.question=question
-        self.cancel_event=cancel_event;self.on_event=on_event;self.pools={};self.trace=[]
-        self.fts_seconds=0;self.rerank_seconds=0
-
-    def lexical(self,args):
-        started=time.perf_counter()
-        try:return self.library.search(**args)
-        finally:self.fts_seconds+=time.perf_counter()-started
-
-    def search(self,**args):
-        args=normalise_search(args);scope=args.pop('search_scope','shortlist');relevance=args.pop('relevance_query',self.question)
-        if scope not in ('shortlist','exhaustive'):raise ValueError('search_scope must be shortlist or exhaustive')
-        if not isinstance(relevance,str) or not relevance.strip() or len(relevance)>8000:raise ValueError('relevance_query must be nonempty text of at most 8000 characters')
-        if scope=='exhaustive' or args.get('sort')=='newest':
-            result=self.lexical(args);result['rerank']={'applied':False,'reason':'exhaustive_or_newest_bypass'};return result
-        limit=min(self.reranker.config.top_k,max(1,min(20,int(args.pop('limit',self.reranker.config.top_k)))))
-        offset=max(0,int(args.pop('offset',0)))
-        binding=json.dumps([args,relevance],sort_keys=True,ensure_ascii=False)
-        if offset and binding not in self.pools:raise ValueError('Shortlist expired or not yet created. Restart at offset 0, or use search_scope exhaustive.')
-        started=time.perf_counter();before_fts=self.fts_seconds
-        try:
-            if binding not in self.pools:
-                candidates=[];next_offset=0;first=None
-                while len(candidates)<self.reranker.config.candidates:
-                    if self.cancel_event is not None and self.cancel_event.is_set():raise ValueError('Search cancelled')
-                    page_args=dict(args,limit=min(20,self.reranker.config.candidates-len(candidates)),offset=next_offset)
-                    if first is not None:page_args['exact_count']=False
-                    page=self.lexical(page_args)
-                    if first is None:first=page
-                    candidates.extend(page['results']);next_offset=page['next_offset']
-                    if next_offset is None:break
-                baseline=[h['passage_id'] for h in candidates];scored={};reason='no_candidates'
-                if candidates:
-                    if self.on_event:self.on_event({'type':'phase','text':f'Reranking {len(candidates)} passages on {self.reranker.config.device}'})
-                    # Preserve evidence; no title guess, text rewrite or silent truncation.
-                    try:scored=self.reranker.score([(relevance,h['text']) for h in candidates],self.cancel_event)
-                    except Exception as error:scored={'error':'scoring_failure','detail':str(error)[:300]}
-                    if not isinstance(scored,dict):scored={'error':'invalid_response'}
-                    scores=scored.get('scores',[]);counts=scored.get('pair_tokens',[])
-                    reason=scored.get('error')
-                    if not reason and (len(scores)!=len(candidates) or any(type(s) not in (int,float) or not math.isfinite(s) for s in scores)):reason='invalid_scores'
-                    if not reason and (scored.get('device')!=self.reranker.config.device or scored.get('gpu_initialized') is not (self.reranker.config.device!='cpu')):reason='device_unverified'
-                    if not reason and (len(counts)!=len(candidates) or any(type(n) is not int or not 0<n<=self.reranker.config.max_pair_tokens for n in counts)):reason='pair_token_budget'
-                    if not reason:
-                        candidates=[dict(hit,rerank_score=scores[i]) for i,hit in sorted(enumerate(candidates),key=lambda pair:(-scores[pair[0]],pair[0]))]
-                info={'applied':reason is None,'reason':reason,'device':self.reranker.config.device,'candidate_limit':self.reranker.config.candidates,
-                      'relevance_query':relevance,'seconds':scored.get('seconds',0),'load_seconds':scored.get('load_seconds',0),'detail':scored.get('detail')}
-                if self.on_event and reason and candidates:self.on_event({'type':'phase','text':'Reranker fallback to lexical order: '+reason})
-                if len(self.pools)>=8:self.pools.pop(next(iter(self.pools)))
-                self.pools[binding]={'base':first,'results':candidates,'info':info,'lexical_has_more':next_offset is not None}
-                self.trace.append({'query':args.get('query'),'baseline_ids':baseline,'ranked_ids':[h['passage_id'] for h in candidates],
-                                   'rerank':info,'scoring':scored})
-            pool=self.pools[binding];hits=copy.deepcopy(pool['results'][offset:offset+limit]);end=offset+len(hits)
-            return {**{k:v for k,v in pool['base'].items() if k not in ('results','next_offset','timings')},
-                    'results':hits,'next_offset':end if hits and end<len(pool['results']) else None,
-                    'match_scope':'candidate_pool','candidate_count':len(pool['results']),'lexical_has_more':pool['lexical_has_more'],
-                    'rerank':dict(pool['info'])}
-        finally:self.rerank_seconds+=max(0,time.perf_counter()-started-(self.fts_seconds-before_fts))

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from .policy import MODES,GUIDANCE as COMPLETION_GUIDANCE,coverage_update,source_ids,RetrievalProgress
 from .query import normalise_search
 from .retrieval_history import RetrievalHistory
+from .search import SearchSession
 from .evidence import compact,leaves
 
 
@@ -52,12 +53,11 @@ def ask(library,model,question,max_rounds=None,note_tokens=6000,on_event=None,pr
     if prior_evidence:system_prompt+='\nprevious_turn tool results are retained source excerpts, revalidated against the current library. You may use and cite them directly while visible; retrieve additional evidence for new needs. Revalidation means those excerpts are unchanged; it does not establish that no newer contradictory documents exist. They are a bounded selection, not the full previous document or an exhaustive update check.'
     if steering is not None:system_prompt+='\nThe user_steering list contains later instructions from the user for this question, in order. Apply them alongside the original question; later corrections take precedence. They persist through checkpoints. Reassess coverage after a correction and keep using retrieved evidence.'
     if effort!='legacy':system_prompt+='\n'+COMPLETION_GUIDANCE+'\nEffort: '+effort+'. '+{'quick':'Be direct and finish promptly once material needs are addressed.','balanced':'Resolve material ambiguity with targeted checks.','thorough':'Broaden coverage and check revisions, conflicts and independent sources where warranted.'}[effort]
-    searcher=None
-    if reranker is not None and reranker.config.enabled:
-        from .rerank import QuestionSearch,GUIDANCE
-        previous_question=next((item['content'] for item in reversed(history) if item['role']=='user'),'')
-        relevance=(previous_question+'\nCurrent question: '+question)[-8000:] if previous_question else question
-        searcher=QuestionSearch(library,reranker,relevance,getattr(model,'cancel_event',None),on_event)
+    previous_question=next((item['content'] for item in reversed(history) if item['role']=='user'),'')
+    relevance=(previous_question+'\nCurrent question: '+question)[-8000:] if previous_question else question
+    searcher=SearchSession(library,reranker,relevance,getattr(model,'cancel_event',None),on_event)
+    if searcher.ranked:
+        from .rerank import GUIDANCE
         system_prompt+='\n\n'+GUIDANCE
     owned=not library.db.in_transaction
     if owned:library.db.execute('BEGIN')
@@ -68,7 +68,7 @@ def ask(library,model,question,max_rounds=None,note_tokens=6000,on_event=None,pr
         result['conversation_evidence']=snapshot(library,result.pop('_carry_results',[]))
         result['previous_evidence']={'revalidated':len(carried),'dropped':dropped}
         if hasattr(model,'diagnostics'):result['model_diagnostics']=model.diagnostics()
-        if searcher is not None:
+        if searcher.ranked:
             result['reranking']=searcher.trace
             from dataclasses import asdict
             result['reranker_settings']=asdict(reranker.config)
@@ -174,7 +174,7 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
             if retrieval.stalled>=3:payload['stall_warning']='Recent retrieval added no new excerpts. Repeated or empty results do not establish absence.'
         return [{'role':'system','content':system_prompt}]+conversation+[{'role':'user','content':question},{'role':'user','content':packed(payload)}]
     def retrieve(tool, callback, args):
-        return call_history.execute(tool, callback, args, serial + 1, searcher)
+        return call_history.execute(tool, callback, args, serial + 1, searcher.resolve(args) if tool == 'search' else None)
 
     for step in range(max_rounds+(2 if steering is not None else 0)):
         if step>=max_rounds and not steering_retry:break
@@ -185,7 +185,7 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
             applied=steering.apply(step+1);instructions.extend(applied)
             if applied:
                 coverage=[];retrieval.stalled=0;call_history.streak=0
-                if searcher is not None:searcher.question=(base_relevance+'\nUser instructions:\n'+'\n'.join(i['text'] for i in instructions))[-8000:]
+                if searcher.ranked:searcher.question=(base_relevance+'\nUser instructions:\n'+'\n'.join(i['text'] for i in instructions))[-8000:]
                 for item in applied:
                     trace.append({'round':step+1,'tool':'steering','status':'applied','instruction':item})
                     if on_event:on_event({'type':'steering','status':'applied',**item})
@@ -319,7 +319,7 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
             stage='tool'
             if name=='search':
                 action=agent_search_args(action)
-                result=retrieve('search', searcher.search if searcher is not None else library.search, action)
+                result=retrieve('search', searcher.search, action)
             elif name in ('search_many','context_many'):
                 field='queries' if name=='search_many' else 'requests'
                 requests=action.get(field)
@@ -332,7 +332,7 @@ def _ask(library,model,question,max_rounds,note_tokens,on_event,system_prompt,st
                     try:
                         if name=='search_many':
                             args=agent_search_args(args)
-                            child=retrieve('search', searcher.search if searcher is not None else library.search, args)
+                            child=retrieve('search', searcher.search, args)
                         else:child=retrieve('context', library.context, args)
                     except (ValueError,TypeError,KeyError,OverflowError,__import__('sqlite3').Error) as error:
                         child={'error':str(error)}

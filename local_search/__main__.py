@@ -34,6 +34,12 @@ def main():
     adopt=sub.add_parser('library-adopt');adopt.add_argument('--preserve-local',action='store_true',help='Preserve pending local work in a recovery backup, then adopt the published version')
     sub.add_parser('gui')
     metadata=sub.add_parser('metadata',add_help=False);metadata.add_argument('metadata_args',nargs=argparse.REMAINDER)
+    shared = sub.add_parser('shared-metadata', help='Read or correct a source in the shared catalogue')
+    shared.add_argument('collection')
+    shared.add_argument('source_key', help='Clip ID for a Web Clipper source')
+    shared.add_argument('--set', nargs=2, metavar=('FIELD', 'JSON_VALUE'))
+    shared.add_argument('--expect', metavar='JSON_VALUE')
+    shared.add_argument('--source-uuid')
     args=p.parse_args()
     if args.command=='metadata':
         from .metadata import main as metadata_main
@@ -69,19 +75,35 @@ def main():
             else:result=library.management.sync() if args.command=='library-sync' else library.management.status()
         elif args.command=='status':result=library.status()
         elif args.command=='catalog':result=library.catalog(args.offset,args.limit,args.status,args.title_query,args.input_mode)
+        elif args.command=='shared-metadata':
+            from .catalogue import describe, set_field
+            if args.set:
+                if args.expect is None or not args.source_uuid:
+                    p.error('--set requires --expect and --source-uuid from a catalogue read')
+                field, value = args.set
+                set_field(library.db, args.collection, args.source_key, field, json.loads(value),
+                          json.loads(args.expect), args.source_uuid)
+            result = describe(library.db, args.collection, args.source_key)
         elif args.command=='search':
+            from .search import SearchSession
+            ranker = None
             if args.relevance_question:
-                from .rerank import RerankConfig,Reranker,QuestionSearch
-                options=RerankConfig(**config.get('reranker',{}))
-                if not options.enabled:raise ValueError('Enable the reranker before using --relevance-question')
-                ranker=Reranker(options)
-                try:
-                    searcher=QuestionSearch(library,ranker,args.relevance_question)
-                    arguments=dict(query=args.query,limit=args.limit,date_field=args.date_field,after=args.after,before=args.before,collection=args.collection,sort=args.sort,exact_count=not args.no_count,input_mode=args.input_mode)
-                    if args.offset:searcher.search(**arguments,offset=0)
-                    result=searcher.search(**arguments,offset=args.offset);result['reranking_trace']=searcher.trace
-                finally:ranker.close()
-            else:result=library.search(args.query,args.limit,args.offset,args.date_field,args.after,args.before,args.collection,args.sort,exact_count=not args.no_count,input_mode=args.input_mode)
+                from .rerank import RerankConfig, Reranker
+                options = RerankConfig(**config.get('reranker', {}))
+                if not options.enabled:
+                    raise ValueError('Enable the reranker before using --relevance-question')
+                ranker = Reranker(options)
+            try:
+                session = SearchSession(library, ranker, args.relevance_question)
+                result = session.search(query=args.query, limit=args.limit, offset=args.offset,
+                    date_field=args.date_field, after=args.after, before=args.before,
+                    collection=args.collection, sort=args.sort, exact_count=not args.no_count,
+                    input_mode=args.input_mode, prime=True)
+                if session.ranked:
+                    result['reranking_trace'] = session.trace
+            finally:
+                if ranker is not None:
+                    ranker.close()
         elif args.command=='document':result=library.read(args.doc_id,args.start_char,args.count_chars)
         elif args.command=='context':result=library.context(args.passage_id,args.doc_id,args.radius_chars)
         else:

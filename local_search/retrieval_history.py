@@ -12,20 +12,15 @@ class RetrievalHistory:
         self.duplicates = []
         self.executed = False
 
-    def execute(self, tool, callback, args, evidence_id, searcher):
+    def execute(self, tool, callback, args, evidence_id, resolved=None):
         defaults = {
             'search': {'limit': 5, 'offset': 0},
             'catalog': {'offset': 0, 'limit': 20, 'status': None, 'title_query': None, 'input_mode': 'advanced'},
             'context': {'doc_id': None, 'radius_chars': 1000},
             'document': {'start_char': 0, 'count_chars': 4000},
         }[tool]
-        if tool == 'search' and searcher is not None:
-            scope = args.get('search_scope', 'shortlist')
-            relevance = args.get('relevance_query', searcher.question)
-            defaults.update(search_scope=scope, relevance_query=relevance)
-            if scope != 'exhaustive' and args.get('sort') != 'newest':
-                defaults['limit'] = searcher.reranker.config.top_k
-        key = json.dumps([tool, {**defaults, **args}], sort_keys=True, ensure_ascii=False)
+        key = json.dumps([tool, resolved if resolved is not None else {**defaults, **args}],
+                         sort_keys=True, ensure_ascii=False)
         if key in self.completed:
             previous = self.completed[key]
             self.duplicates.append(previous)

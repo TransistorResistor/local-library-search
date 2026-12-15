@@ -6,10 +6,12 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from local_search.ingest import ingest_folder
+from local_search.catalogue import describe, set_field
+from local_search.ingest import ingest_clipper, ingest_folder
 from local_search.metadata import BACKFILL_SUFFIX, backfill, load_profile
 from local_search.metadata_store import _migrate, enqueue, register
 from local_search.store import Library, SCHEMA
+from local_search.search import SearchSession
 
 
 class PhaseOneTests(unittest.TestCase):
@@ -22,6 +24,55 @@ class PhaseOneTests(unittest.TestCase):
         self.db.execute("INSERT INTO settings VALUES('schema','1')")
         self.db.commit()
         self.addCleanup(self.db.close)
+
+    def test_shared_session_lexical_and_ranked_parity(self):
+        with self.db:
+            for n in range(3):
+                self.library.put('papers', str(n), str(n), f'https://example.org/{n}',
+                                 [{'text': f'transformer load item {n}', 'page': n + 1}])
+        args = dict(query='transformer', collection='papers', limit=1)
+        self.assertEqual(SearchSession(self.library).search(**args)['results'],
+                         self.library.search(**args)['results'])
+        config = SimpleNamespace(enabled=True, top_k=2, candidates=3, device='cpu')
+        ranker = SimpleNamespace(config=config, score=lambda *_: {})
+        session = SearchSession(self.library, ranker, 'transformer')
+        first = session.search(**args)
+        self.assertEqual(first['match_scope'], 'candidate_pool')
+        self.assertEqual(first['next_offset'], 1)
+        second = session.search(**args, offset=1)
+        primed = SearchSession(self.library, ranker, 'transformer').search(**args, offset=1, prime=True)
+        self.assertEqual(second['results'], primed['results'])
+        with self.db:
+            self.library.put('papers', '0', '0', 'https://example.org/0', [{'text': 'updated text'}])
+        with self.assertRaisesRegex(ValueError, 'Library changed'):
+            session.search(**args, offset=1)
+
+    def test_common_catalogue_keeps_clipper_tag_origin_and_override(self):
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / 'clips.db'
+            self.library.path = Path(scratch) / 'library.db'
+            with sqlite3.connect(path) as clips:
+                clips.executescript("""
+                    CREATE TABLE clips(id INTEGER PRIMARY KEY,title,captured_at,content_text);
+                    INSERT INTO clips VALUES(1,'Tags test',1600000000,'Technical specifications.');
+                    CREATE TABLE tags(id INTEGER PRIMARY KEY,name);
+                    INSERT INTO tags VALUES(1,'AI');
+                    CREATE TABLE clip_tags(clip_id,tag_id);
+                    INSERT INTO clip_tags VALUES(1,1);
+                """)
+            clips.close()
+            _migrate(self.library, apply=True)
+            config = {'path': str(path), 'name': 'clips'}
+            ingest_clipper(self.library, config)
+            record = describe(self.db, 'clips', 1)
+            self.assertEqual(record['metadata']['tags']['origin'], 'imported')
+            identity = record['source']['source_uuid']
+            set_field(self.db, 'clips', 1, 'tags', ['Artificial intelligence'], ['AI'], identity)
+            with self.assertRaisesRegex(ValueError, 'changed since review'):
+                set_field(self.db, 'clips', 1, 'tags', [], ['AI'], identity)
+            ingest_clipper(self.library, config)
+            self.assertEqual(describe(self.db, 'clips', 1)['metadata']['tags'],
+                             {'value': ['Artificial intelligence'], 'status': 'accepted', 'origin': 'manual'})
 
     def test_undated_clip_matches_only_clip_filter(self):
         self.library.put('clips', '1', 'Title', 'https://example.org/doc.pdf',
