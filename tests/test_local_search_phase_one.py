@@ -33,10 +33,12 @@ class PhaseOneTests(unittest.TestCase):
         args = dict(query='transformer', collection='papers', limit=1)
         self.assertEqual(SearchSession(self.library).search(**args)['results'],
                          self.library.search(**args)['results'])
-        config = SimpleNamespace(enabled=True, top_k=2, candidates=3, device='cpu')
-        ranker = SimpleNamespace(config=config, score=lambda *_: {})
+        config = SimpleNamespace(enabled=True, top_k=2, candidates=3, device='cpu', max_pair_tokens=512)
+        ranker = SimpleNamespace(config=config, score=lambda *_: dict(
+            scores=[1.0, 3.0, 2.0], pair_tokens=[10, 10, 10], device='cpu', gpu_initialized=False))
         session = SearchSession(self.library, ranker, 'transformer')
         first = session.search(**args)
+        self.assertTrue(first['rerank']['applied'])
         self.assertEqual(first['match_scope'], 'candidate_pool')
         self.assertEqual(first['next_offset'], 1)
         second = session.search(**args, offset=1)

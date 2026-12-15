@@ -1,6 +1,7 @@
 """Shared lexical and optional ranked search sessions."""
 import copy
 import json
+import math
 import time
 
 from .query import normalise_search
