@@ -15,6 +15,54 @@ from local_search.search import SearchSession
 
 
 class PhaseOneTests(unittest.TestCase):
+    def test_sections_preserve_duplicate_passage_occurrences(self):
+        from local_search.ingest import clip_document
+        from local_search.evidence import compact
+        html = ('<h1>Field guide</h1><h2>Preparation</h2><p>Check the label.</p>'
+                '<h2>Operation</h2><p>Check the label.</p><p>Record the reading.</p>')
+        text, sections = clip_document({'content_html': html})
+        with self.db:
+            self.library.put('clips', '1', 'Field guide', 'https://example.org/guide',
+                             [{'text': text}], detail={'sections': sections})
+        result = self.library.search('label')
+        hit, = result['results']
+        first, second = hit['locations']
+        self.assertEqual(first['section']['path'], ['Field guide', 'Preparation'])
+        self.assertEqual(second['section']['path'], ['Field guide', 'Operation'])
+        for location in (first, second):
+            self.assertEqual(text[location['start_char']:location['end_char']], 'Check the label.')
+        context = self.library.context(hit['passage_id'], source_id=second['source_id'],
+                                       start_char=second['start_char'])
+        self.assertIn('Record the reading.', context['text'])
+        self.assertNotIn('Preparation', context['text'])
+        self.assertEqual(compact(result)['results'][0]['locations'][1]['section'],
+                         ['Field guide', 'Operation'])
+        with self.db:
+            self.library.put('archive', '1', 'Legacy', 'legacy.pdf', [{'text': 'Legacy keyword', 'page': 7}])
+        legacy = self.library.search('keyword')['results'][0]
+        self.assertNotIn('section', legacy['locations'][0])
+        self.assertEqual(self.library.context(legacy['passage_id'])['page'], 7)
+
+    def test_pdf_outline_anchors_preserve_page_and_offsets(self):
+        from local_search.document_structure import pdf_sections
+        first = SimpleNamespace(title='Preparation', page=0)
+        child = SimpleNamespace(title='Checklist', page=0)
+        last = SimpleNamespace(title='Operation', page=1)
+        reader = SimpleNamespace(outline=[first, [child], last],
+                                 get_destination_page_number=lambda item: item.page)
+        pages = [{'page':1, 'text':'Preparation\nChecklist\nCheck tools.'},
+                 {'page':2, 'text':'Operation\nStart the pump.'}]
+        sections = pdf_sections(reader, pages)
+        self.assertEqual(sections[1]['path'], ['Preparation', 'Checklist'])
+        with self.db:
+            self.library.put('pdfs', '1', 'Manual', 'manual.pdf', pages, detail={'sections':sections})
+        hit = self.library.search('pump')['results'][0]
+        location = hit['locations'][0]
+        self.assertEqual((location['page'],location['section']['path']), (2,['Operation']))
+        context = self.library.context(hit['passage_id'], source_id=location['source_id'],
+                                       start_char=location['start_char'])
+        self.assertEqual(context['text'], pages[1]['text'])
+
     def test_partial_acceptance_and_quote_recovery(self):
         import json
         from local_search.metadata import extract

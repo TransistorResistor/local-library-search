@@ -17,8 +17,9 @@ from pathlib import Path
 from .store import sha, utc_now
 from .progress import Progress,FailureLog
 from .sqlite_paths import connect_readonly,network_path
+from .document_structure import find_heading, pdf_sections, sections_from_headings
 
-EXTRACT_VERSION='pdf-text-v1'
+EXTRACT_VERSION='pdf-text-bookmarks-v2'
 
 
 class RefreshCancelled(Exception):
@@ -111,7 +112,7 @@ def extract_pdf(path,options):
             review={'accepted':False,'reasons':['page extraction failed: '+type(e).__name__]};text=''
         quality.append(dict(page=number,**review))
         if review['accepted']:segments.append({'page':number,'text':text})
-    return dict(segments=segments,quality=quality,pages=len(reader.pages),
+    return dict(segments=segments,quality=quality,pages=len(reader.pages),sections=pdf_sections(reader,segments),
                 reason=None if segments else 'no pages passed text quality',
                 pdf_creation_date=str((reader.metadata or {}).get('/CreationDate','')),
                 title=str((reader.metadata or {}).get('/Title',''))[:500])
@@ -237,32 +238,56 @@ def ingest_folder(library,config,extractor=extract_isolated,on_progress=None,on_
 
 
 class HTMLText(HTMLParser):
-    def __init__(self):super().__init__();self.parts=[];self.hidden=0
+    def __init__(self):
+        super().__init__()
+        self.parts=[];self.hidden=0
+        self.heading = None
+        self.headings = []
     def handle_starttag(self,tag,attrs):
         if tag in ('script','style'):self.hidden+=1
         if not self.hidden and tag in ('p','div','br','li','h1','h2','h3','h4','h5','h6','tr','section','article'):self.parts.append('\n\n')
+        if not self.hidden and tag in ('h1','h2','h3','h4','h5','h6'):
+            self.heading = tag, len(self.parts)
     def handle_endtag(self,tag):
         if tag in ('script','style'):self.hidden=max(0,self.hidden-1)
         elif not self.hidden and tag in ('p','div','li','h1','h2','h3','h4','h5','h6','tr','section','article'):self.parts.append('\n\n')
+        if self.heading and self.heading[0] == tag:
+            level, start = self.heading
+            self.headings.append((int(level[1]), ' '.join(''.join(self.parts[start:]).split())[:300]))
+            self.heading = None
     def handle_data(self,text):
         if not self.hidden:self.parts.append(text)
 
 
 def clip_text(row):
+    return clip_document(row)[0]
+
+
+def clip_document(row):
     """Index the stored HTML body plus distinct plain-text content, without assets."""
     plain=(row.get('content_text') or '').replace('\x00','').strip()
     html=row.get('content_html') or ''
-    if not html:return plain
+    if not html:return plain, []
     parser=HTMLText();parser.feed(html);parser.close()
     body=''.join(parser.parts).replace('\x00','').strip()
-    if not body:return plain
+    if not body:return plain, []
     # Plain text is often a differently wrapped copy or summary of the HTML.
     normal=lambda value:' '.join(value.split())
-    if not plain or normal(plain) in normal(body):return body
-    if normal(body) in normal(plain):return plain
-    seen={normal(part) for part in re.split(r'\n\s*\n',body) if part.strip()}
-    extra=[part.strip() for part in re.split(r'\n\s*\n',plain) if part.strip() and normal(part) not in seen]
-    return '\n\n'.join([body]+extra)
+    text = body
+    if plain and normal(plain) not in normal(body):
+        if normal(body) in normal(plain):
+            text = plain
+        else:
+            seen={normal(part) for part in re.split(r'\n\s*\n',body) if part.strip()}
+            extra=[part.strip() for part in re.split(r'\n\s*\n',plain) if part.strip() and normal(part) not in seen]
+            text = '\n\n'.join([body]+extra)
+    headings, cursor = [], 0
+    for level, title in parser.headings:
+        position = find_heading(text, title, cursor)
+        if position is not None:
+            headings.append((position, level, title, None))
+            cursor = position + 1
+    return text, sections_from_headings(headings, len(text) if text == plain else len(body))
 
 
 @contextmanager
@@ -423,7 +448,7 @@ def ingest_clipper(library,config,on_progress=None,on_failure=None,inventory=Non
                 check_cancel(cancel_event)
                 key=str(row['id']);seen.add(key)
                 progress.emit('Processing clip (commit pending)',str(path)+'#clip='+key,force=True)
-                text=clip_text(row)
+                text,sections=clip_document(row)
                 if not text.strip() and row.get('attachments'):
                     text=' '.join([row['title'] or '', *(item['filename'] or '' for item in row['attachments'])]).strip() or 'PDF attachment'
                 status='indexed' if text.strip() else 'skipped'
@@ -431,7 +456,7 @@ def ingest_clipper(library,config,on_progress=None,on_failure=None,inventory=Non
                     [{'text':text,'page':None}] if text else [],byte_hash=sha(text),
                     added_at=date(row['captured_at']),added_basis='clipper_captured_at',
                     published_at=date(row['date_published_norm']),date_precision=row['date_precision'],status=status,
-                    detail={'source_database':str(path),'clip_id':row['id'],
+                    detail={'source_database':str(path),'clip_id':row['id'],'sections':sections,
                             'attachments':row.get('attachments', []),
                             'imported_metadata':row.get('imported_metadata', {}),'reason':'no stored text; PDF attachments are not implicitly extracted' if not text else None})
                 stats[status]+=1

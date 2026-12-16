@@ -18,7 +18,8 @@ def action_schema(citation_ids=None):
             'after':text,'before':text,'collection':text,'sort':{'type':'string','enum':['relevance','newest']},
             'input_mode':{'type':'string','enum':['simple','advanced']},'exact_count':{'type':'boolean'},'search_scope':{'type':'string','enum':['shortlist','exhaustive']},'relevance_query':text}),
         action('catalog',{'offset':integer,'limit':integer,'status':text,'title_query':text,'input_mode':{'type':'string','enum':['simple','advanced']}}),
-        action('context',{'passage_id':integer,'doc_id':integer,'radius_chars':integer},['passage_id']),
+        action('context',{'passage_id':integer,'doc_id':integer,'radius_chars':integer,
+                          'source_id':integer,'start_char':integer},['passage_id']),
         action('document',{'doc_id':integer,'start_char':integer,'count_chars':integer},['doc_id']),
         action('save_note',{'evidence_id':integer},['evidence_id']),action('remove_note',{'evidence_id':integer},['evidence_id']),
         action('checkpoint',{}),action('answer',{'answer':text,'citations':{'type':'array','items':integer},'gaps':strings},['answer','citations'])]}

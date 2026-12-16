@@ -26,6 +26,8 @@ def main():
     search.add_argument('--relevance-question',help='Rerank FTS candidates against this question (requires enabled reranker)')
     doc=sub.add_parser('document');doc.add_argument('doc_id',type=int);doc.add_argument('--start-char',type=int,default=0);doc.add_argument('--count-chars',type=int,default=4000)
     context=sub.add_parser('context');context.add_argument('passage_id',type=int);context.add_argument('--doc-id',type=int);context.add_argument('--radius-chars',type=int,default=1000)
+    context.add_argument('--source-id',type=int)
+    context.add_argument('--start-char',type=int,help='Exact occurrence offset from a search location')
     ask=sub.add_parser('ask');ask.add_argument('question');ask.add_argument('--trace',type=Path);ask.add_argument('--max-rounds',type=int,help='Override response budget, including finalisation')
     ask.add_argument('--effort',choices=('legacy','quick','balanced','thorough'),help='Override configured effort (6/12/24 responses; legacy retains previous policy)')
     ask.add_argument('--note-tokens',type=int,help='Notebook token limit (64..32768); overrides agent_options.note_tokens, default 6000')
@@ -105,7 +107,8 @@ def main():
                 if ranker is not None:
                     ranker.close()
         elif args.command=='document':result=library.read(args.doc_id,args.start_char,args.count_chars)
-        elif args.command=='context':result=library.context(args.passage_id,args.doc_id,args.radius_chars)
+        elif args.command=='context':result=library.context(args.passage_id,args.doc_id,args.radius_chars,
+                                                           source_id=args.source_id,start_char=args.start_char)
         else:
             from .model_session import model_session
             with model_session(config['model']) as model:

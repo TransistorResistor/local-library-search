@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .sqlite_paths import network_path
 from .query import compile_query
+from .document_structure import section_at
 
 
 def utc_now():
@@ -242,8 +243,20 @@ class Library:
                 item.pop('position')
                 locations.setdefault(passage,(total,[]))[1].append(item)
         hits=[]
+        source_ids = {location['source_id'] for _, items in locations.values() for location in items}
+        outlines = {}
+        if source_ids:
+            placeholders = ','.join('?' for _ in source_ids)
+            outlines = {row[0]: json.loads(row[1]) for row in self.db.execute(
+                f"""SELECT id,json_extract(detail,'$.sections') FROM sources
+                    WHERE id IN ({placeholders}) AND json_type(detail,'$.sections')='array'""",
+                list(source_ids))}
         for row in rows:
             total,locs=locations.get(row['id'],(0,[]))
+            for loc in locs:
+                section = section_at(outlines.get(loc['source_id'], []), loc['start_char'], loc['end_char'])
+                if section:
+                    loc['section'] = section
             newest=row['newest'] if selected_date else (locs[0][date_field] if locs else None)
             hits.append(dict(passage_id=row['id'],text=row['text'],rank=row['rank'],
                              newest=newest,locations=locs,location_count=total))
@@ -258,14 +271,37 @@ class Library:
         return dict(doc_id=doc_id,start_char=start,end_char=end,total_chars=len(text),text=text[start:end],
                     next_start=end if end<len(text) else None,sources=self.sources_for(doc_id)[:20])
 
-    def context(self,passage_id,doc_id=None,radius_chars=1000):
+    def context(self,passage_id,doc_id=None,radius_chars=1000,*,source_id=None,start_char=None):
+        source = None
+        if source_id is not None:
+            source_id = int(source_id)
+            source = self.db.execute('SELECT doc_id,detail FROM sources WHERE id=?',(source_id,)).fetchone()
+            if not source or source['doc_id'] is None or (doc_id is not None and int(doc_id) != source['doc_id']):
+                raise ValueError('Source does not match the indexed document')
+            doc_id = source['doc_id']
         if doc_id is None:
             candidates=[r[0] for r in self.db.execute('SELECT DISTINCT doc_id FROM locations WHERE passage_id=? ORDER BY doc_id LIMIT 21',(int(passage_id),))]
             if len(candidates)>1:raise ValueError('This repeated passage has different document contexts. Choose doc_id from your search result: '+str(candidates[:20]))
         sql='SELECT * FROM locations WHERE passage_id=?';params=[int(passage_id)]
         if doc_id is not None:sql+=' AND doc_id=?';params.append(int(doc_id))
+        if start_char is not None:sql+=' AND start_char=?';params.append(int(start_char))
         row=self.db.execute(sql+' ORDER BY doc_id,start_char LIMIT 1',params).fetchone()
         if not row:raise ValueError('Unknown passage/document location')
         radius=max(0,min(6000,int(radius_chars)))
-        result=self.read(row['doc_id'],max(0,row['start_char']-radius),row['end_char']-max(0,row['start_char']-radius)+radius)
-        result.update(passage_id=passage_id,page=row['page']);return result
+        start = max(0, row['start_char'] - radius)
+        end = row['end_char'] + radius
+        section = None
+        if source:
+            section = section_at(json.loads(source['detail']).get('sections', []),
+                                 row['start_char'], row['end_char'])
+            if section:
+                start = max(start, section['start_char'])
+                end = min(end, section['end_char'])
+        result = self.read(row['doc_id'], start, end-start)
+        if source_id is not None:
+            result['sources'] = [dict(source, page=row['page']) for source in self.sources_for(row['doc_id'])
+                                 if source['id'] == source_id]
+        if section:
+            result['section'] = section
+        result.update(passage_id=passage_id,page=row['page'])
+        return result

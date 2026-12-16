@@ -16,7 +16,7 @@ class RetrievalHistory:
         defaults = {
             'search': {'limit': 5, 'offset': 0},
             'catalog': {'offset': 0, 'limit': 20, 'status': None, 'title_query': None, 'input_mode': 'advanced'},
-            'context': {'doc_id': None, 'radius_chars': 1000},
+            'context': {'doc_id': None, 'radius_chars': 1000, 'source_id': None, 'start_char': None},
             'document': {'start_char': 0, 'count_chars': 4000},
         }[tool]
         key = json.dumps([tool, resolved if resolved is not None else {**defaults, **args}],

@@ -911,9 +911,14 @@ class App(SourceActionsView, ConversationsView):
             self.read_document();return
         versions=dict(self.result_versions)
         def work():
-            library=self.get_library(config);self.check_document(library,hit['locations'][0]['doc_id'],versions)
-            return library.context(hit['passage_id'],doc_id=hit['locations'][0]['doc_id'],radius_chars=2000)
-        def show(result):self.show(result['text']);self.source_links(result['sources'])
+            location = hit['locations'][0]
+            library=self.get_library(config);self.check_document(library,location['doc_id'],versions)
+            return library.context(hit['passage_id'],doc_id=location['doc_id'],radius_chars=2000,
+                                   source_id=location['source_id'],start_char=location['start_char'])
+        def show(result):
+            heading = ' › '.join(result.get('section', {}).get('path', []))
+            self.show(heading+'\n\n'+result['text'] if heading else result['text'])
+            self.source_links(result['sources'])
         self.submit(work,show)
 
     def read_document(self,next_page=False):

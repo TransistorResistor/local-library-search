@@ -14,7 +14,10 @@ def compact(value):
             for source in result[field]:
                 ident=source.get(id_key)
                 sources[ident]={'source_id':ident,**{key:child for key,child in source.items() if key in metadata}}
-                references.append({key:child for key,child in source.items() if key in (id_key,'doc_id','page','start_char','end_char')})
+                reference = {key:child for key,child in source.items() if key in (id_key,'doc_id','page','start_char','end_char')}
+                if 'section' in source:
+                    reference['section'] = source['section']['path']
+                references.append(reference)
             result[field]=references
         return result
     result=walk(value)
