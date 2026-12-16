@@ -30,6 +30,7 @@
 !/run-metadata-review.ps1
 !/local_search/
 !/local_search/*.py
+!/local_search/common_fields.json
 __pycache__/
 *.pyc
 .env

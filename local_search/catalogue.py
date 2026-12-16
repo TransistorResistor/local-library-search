@@ -1,23 +1,36 @@
 """Shared metadata view over the existing library and its imported sources."""
 import json
 import time
+from pathlib import Path
 
 from .metadata_profile import canonical
 from .metadata_resolver import plain_value, resolve_metadata
 from .metadata_store import migrated
 
 
-FIELDS = {
-    'publisher': 'text',
-    'originator': 'text',
-    'acquisition': 'text',
-    'document_type': 'text',
-    'maturity': 'text',
-    'currency': 'text',
-    'evidential_role': 'text',
-    'keywords': 'terms',
-    'tags': 'terms',
-}
+DEFINITIONS = json.loads(Path(__file__).with_name('common_fields.json').read_text(encoding='utf-8'))
+FIELDS = {name: spec['type'] for name, spec in DEFINITIONS.items()}
+
+
+def field_description(db, name, item):
+    value = plain_value(item)
+    result = {key: item[key] for key in ('origin', 'status')}
+    result['value'] = value
+    aliases = DEFINITIONS.get(name, {}).get('aliases')
+    if aliases:
+        from .metadata_aliases import normalise_item
+        kind = 'string_list' if FIELDS[name] == 'terms' else 'string'
+        preferred = normalise_item({'value': value}, {'type': kind, 'aliases': aliases})['value']
+        if preferred != value:
+            result['display_value'] = preferred
+    if result['origin'] not in ('imported', 'manual') and item.get('job_id'):
+        job = db.execute('SELECT attempts FROM metadata_jobs WHERE id=?', (item['job_id'],)).fetchone()
+        if job:
+            attempts = json.loads(job['attempts'])
+            notes = next((attempt['validation_notes'] for attempt in reversed(attempts) if 'validation_notes' in attempt), [])
+            result['warnings'] = [{key: note[key] for key in ('severity', 'reason') if key in note}
+                                  for note in notes if note.get('field') in (None, name)]
+    return result
 
 
 def source_record(db, collection, source_key):
@@ -38,8 +51,7 @@ def describe(db, collection, source_key):
         'source': {**{field: row[field] for field in ('id', 'collection', 'source_key', 'title',
                     'locator', 'text_hash', 'added_at', 'published_at', 'date_precision', 'status')},
                    'source_uuid': identity, 'clip_id': detail.get('clip_id')},
-        'metadata': {name: {'value': plain_value(item), 'origin': item['origin'],
-                            'status': item['status']} for name, item in resolved.items()},
+        'metadata': {name: field_description(db, name, item) for name, item in resolved.items()},
     }
 
 

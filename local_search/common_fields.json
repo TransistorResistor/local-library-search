@@ -1,0 +1,12 @@
+{
+  "publisher": {"type": "text"},
+  "originator": {"type": "text"},
+  "acquisition": {"type": "text"},
+  "document_type": {"type": "text"},
+  "maturity": {"type": "text"},
+  "currency": {"type": "text"},
+  "evidential_role": {"type": "text"},
+  "report_number": {"type": "text"},
+  "keywords": {"type": "terms"},
+  "tags": {"type": "terms"}
+}

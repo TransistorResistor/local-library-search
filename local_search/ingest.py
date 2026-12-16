@@ -311,27 +311,32 @@ def clipper_metadata_mapping(config):
         if isinstance(spec, str):
             spec = {'column': spec}
         if (not isinstance(field, str) or not field.strip() or not isinstance(spec, dict)
-                or set(spec) - {'column', 'format'} or not isinstance(spec.get('column'), str)
+                or set(spec) - {'column', 'format', 'key'} or not isinstance(spec.get('column'), str)
                 or not spec['column'].strip() or spec.get('format', 'scalar') not in ('scalar', 'json')):
             raise ValueError(f'Invalid clipper metadata mapping for {field!r}; expected a column name or column/format object')
-        resolved[field] = (spec['column'], spec.get('format', 'scalar'))
+        key = spec.get('key')
+        if 'key' in spec and (spec.get('format') != 'json' or not isinstance(key, str) or not key.strip()):
+            raise ValueError(f'Clipper metadata key requires JSON format and a nonempty key for {field!r}')
+        resolved[field] = (spec['column'], spec.get('format', 'scalar'), key)
     return resolved
 
 
 def mapped_clip_metadata(row, mapping):
     values = {}
-    for field, (column, format_name) in mapping.items():
+    for field, (column, format_name, key) in mapping.items():
         value = row[column]
         if value is None or isinstance(value, str) and not value.strip():
             continue
         if format_name == 'json':
             try:
                 value = json.loads(value)
+                if key is not None:
+                    value = value.get(key) if isinstance(value, dict) else None
             except (ValueError, TypeError) as error:
                 raise ValueError(f"Clip {row['id']}: column {column!r} must contain valid JSON for {field!r}") from error
         elif isinstance(value, bytes):
             raise ValueError(f"Clip {row['id']}: column {column!r} contains a BLOB; use a text or numeric column")
-        if value is not None:
+        if value is not None and (not isinstance(value, str) or value.strip()):
             values[field] = value
     return values
 
@@ -349,7 +354,7 @@ def discover_clipper(library,config,inventory,on_progress=None,cancel_event=None
                 raise ValueError('Unsupported clipper schema; expected clips(id,title,captured_at,content_text/content_html)')
             wanted=['id','title','captured_at','url','canonical_url','content_text','content_html','date_published_norm','date_precision']
             mapping = clipper_metadata_mapping(config)
-            mapped_columns = {column for column, _ in mapping.values()}
+            mapped_columns = {column for column, _, _ in mapping.values()}
             missing = mapped_columns - columns
             if missing:
                 raise ValueError('Mapped clipper columns do not exist: ' + ', '.join(sorted(missing)))
