@@ -12,15 +12,15 @@ Copy `metadata-profile.example.json` to your own `metadata-profile.json`. Edit t
 python -m local_search.metadata profile --profile metadata-profile.json
 ```
 
-Supported types: string, number, integer, boolean, date, string_list, date_list and interval_list. String fields/lists can have allowed `enum` values. Dates preserve year/month/day precision; cutoff dates and reporting intervals carry scopes. Generated keywords are labelled suggestions. The starter profile requires quoted evidence for its factual fields. The starter enables auto-accept. Literal quote matching does not establish correct interpretation.
+Supported types: string, number, integer, boolean, date, string_list, date_list and interval_list. String fields/lists can have allowed `enum` values. Dates preserve year/month/day precision; cutoff dates and reporting intervals carry scopes. Generated keywords are labelled suggestions. The starter profile requests quoted evidence for its factual fields. The starter enables auto-accept. Literal quote matching does not establish correct interpretation.
 
 If a web clipper already stores a value in a custom column, map that column in the clipper source config and refresh the library to import it. The mapping applies to new and existing clips and uses no model inference. See [Importing custom web clip fields](LOCAL_SEARCH_README.md#importing-custom-web-clip-fields) for the mapping syntax and how source hooks read imported values.
 
 ### Auto-accept and manual review
 
-In **Extraction controls → Edit fields / prompts**, enable auto-accept for fields you want to accept automatically, then save the profile and queue work with that saved version. Omitted auto-accept settings default to enabled for ordinary fields. Common security and handling marking fields default to review. Explicit profile settings take precedence. Existing explicit opt-outs and previously saved results are preserved.
+New extractions automatically accept populated fields, including markings and fields with legacy auto_accept settings. Manual overrides and imported values keep precedence. Minor warnings record evidence formatting changes, corrected references and repairs. Major warnings cover absent requested quotes, unverified quotations, unexpected types, missing scope and vocabulary mismatches. Unverified quotes remain in the audit record. Select extracted or all in the review window to inspect warnings.
 
-Each valid populated field can be accepted independently. A job can remain in needs_review while accepted fields already appear in the catalogue. Fields with validation errors stay out of the effective values. Null fields represent unknowns. Manual overrides retain priority.
+The validator withholds fields with invalid dates, reversed date intervals or future publication dates. Partial publication dates are future only when their earliest possible day is after today. Other valid fields can be saved immediately. Null values are unknown. Existing review jobs retain their recorded state.
 
 Evidence matching tolerates spacing, case, typographic punctuation and PDF word wrapping. A unique alternate excerpt or a tightly bounded spelling correction can restore a quote. The Evidence tab shows the model quotation and recovered source wording or a nearby line for review. Automatically repaired JSON goes through validation again. Review the Attempts tab to audit repairs. Dry runs only report the results.
 
@@ -54,7 +54,7 @@ Every item gets at most three calls total, configurable downwards, within its in
 
 - Malformed JSON is caught, recorded and sent to a fresh formatting-repair request containing the schema, candidate and error, without the document or earlier conversation.
 - Formatting repair temporarily disables thinking and uses schema-constrained generation when supported. It is revalidated against the original retained excerpts. Valid fields can be accepted after repair. Inspect the recorded repair warning for details.
-- Type/date/evidence failures can trigger a targeted retry using the bounded original excerpts and validation feedback. Truncation is handled as incomplete extraction, rather than pretending formatting can recover missing facts.
+- Date failures can trigger a targeted retry using the bounded original excerpts and validation feedback. Truncation is handled as incomplete extraction, rather than pretending formatting can recover missing facts.
 - Exhaustion marks that item failed or needing review and continues to the next item. Invalid evidence is not committed as a valid field. Original attempts, outputs, prompts and timings remain reviewable.
 
 Configure thinking under **Settings → Local model → Thinking** and click **Save settings** before starting extraction. The worker reads `model.thinking` when it starts, using the same model setting as Ask. The metadata profile controls fields and input limits.

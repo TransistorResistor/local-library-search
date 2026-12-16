@@ -4,7 +4,6 @@ import time
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
-from .metadata_profile import field_auto_accept
 from .metadata_profile import canonical,profile_hash,validate_profile
 
 
@@ -194,7 +193,7 @@ def commit_result(library,job,result,profile):
                     if result.get('review_action')!='accept':
                         result['preserved_manual_fields'].append(name);continue
                     db.execute('UPDATE metadata_overrides SET value=?,updated_at=? WHERE source_uuid=? AND field=?',(canonical(value),time.time(),job['source_uuid'],name))
-                status = 'accepted' if state == 'accepted' or field_auto_accept(field) else 'needs_review'
+                status = 'accepted'
                 db.execute('''INSERT INTO metadata_values VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(source_uuid,field) DO UPDATE SET
                   content_hash=excluded.content_hash,profile_hash=excluded.profile_hash,value=excluded.value,status=excluded.status,
                   origin=excluded.origin,job_id=excluded.job_id,updated_at=excluded.updated_at''',

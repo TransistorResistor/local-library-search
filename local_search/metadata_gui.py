@@ -192,7 +192,16 @@ class MetadataApp:
         self.title.set(record['title']+(' · Source changed: acceptance blocked' if record['stale'] else ''))
         self.fields.delete(*self.fields.get_children())
         for field in record['profile']['fields']:
-            name=field['name'];self.fields.insert('','end',iid=name,values=(name,summary(self.values.get(name)),'Manual edit' if name in self.manual else 'Review'))
+            name = field['name']
+            attempts = json.loads(record['job']['attempts'])
+            notes = next((a['validation_notes'] for a in reversed(attempts) if 'validation_notes' in a), [])
+            levels = {n.get('severity','minor') for n in notes if n.get('field') in (name,None)}
+            label = 'Manual edit' if name in self.manual else record['job']['status']
+            if any(issue.startswith(name+':') for issue in record['issues']):
+                label = 'Review'
+            elif levels:
+                label = 'Major warning' if 'major' in levels else 'Minor warning'
+            self.fields.insert('', 'end', iid=name, values=(name,summary(self.values.get(name)),label))
         self._text(self.attempts,'Prompt:\n'+record['prompt']+'\n\nValidation issues:\n'+json.dumps(record['issues'],indent=2)+'\n\nAttempts:\n'+json.dumps(json.loads(record['job']['attempts']),ensure_ascii=False,indent=2))
         names=self.fields.get_children()
         if names:self.fields.selection_set(names[0]);self.select_field()

@@ -39,12 +39,32 @@ class PhaseOneTests(unittest.TestCase):
         excerpts = [dict(excerpt_id='E1', text=text, start_char=0)]
         with patch('local_search.metadata.prepare', return_value=([], excerpts)):
             result = extract(dict(source_id=1,total_chars=len(text)), model, profile)
-        self.assertEqual(commit_result(self.library,job,result,profile), 'needs_review')
+        self.assertEqual(commit_result(self.library,job,result,profile), 'extracted')
         self.assertEqual(dict(self.db.execute('SELECT field,status FROM metadata_values')),
-                         {'publisher':'accepted', 'marking':'needs_review'})
+                         {'publisher':'accepted', 'marking':'accepted', 'amount':'accepted'})
         self.assertEqual(result['metadata']['publisher']['evidence'][0],
                          dict(excerpt_id='E1',quote='ABC\nEngineering'))
-        self.assertTrue(result['issues'][0].startswith('amount:'))
+        self.assertEqual(result['issues'], [])
+        self.assertEqual(result['metadata']['amount']['evidence'], [])
+        self.assertEqual({n['severity'] for n in result['validation_notes']}, {'minor','major'})
+
+    def test_warning_policy_dates(self):
+        import json
+        from datetime import date, timedelta
+        from local_search.metadata_profile import parse_and_validate
+        fields = [dict(name='publication_date',type='date'),dict(name='deadline',type='date')]
+        tomorrow = (date.today()+timedelta(days=1)).isoformat()
+        for raw in ['2024-02-30','31 Smarch',tomorrow,'2023-02-29','2024-13']:
+            notes = []
+            data = dict(publication_date={'value':raw},deadline={'value':tomorrow,'evidence':[]})
+            parsed, issues = parse_and_validate(json.dumps(data),dict(fields=fields),[],notes)
+            self.assertEqual(len(issues),1)
+            self.assertTrue(issues[0].startswith('publication_date:'))
+            self.assertTrue(any(n['severity']=='major' for n in notes))
+        for raw in ['2024-02-29','29 February 2024',date.today().isoformat(),str(date.today().year),date.today().strftime('%Y-%m')]:
+            data = dict(publication_date={'value':raw}, deadline=None)
+            self.assertFalse(parse_and_validate(json.dumps(data),dict(fields=fields),[])[1])
+
 
     def setUp(self):
         self.library = Library.__new__(Library)

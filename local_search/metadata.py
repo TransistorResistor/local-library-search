@@ -12,7 +12,6 @@ import time
 from pathlib import Path
 from .inference_server import InferenceServerError
 from .metadata_progress import ExtractionProgress, emit_progress
-from .metadata_profile import field_auto_accept
 from .metadata_profile import load_profile,validate_profile,profile_hash,instructions,schema_for,parse_and_validate,canonical
 from .metadata_store import inspect,migrate,migrated,register,enqueue,commit_result
 from .metadata_resolver import BACKFILL_SUFFIX, protected_fields, backfill_coverage
@@ -250,7 +249,7 @@ def extract(source,model,profile):
                 notes = []
                 parsed,issues=parse_and_validate(raw,profile,excerpts,notes)
                 if repaired:
-                    notes.append(dict(field=None, reason='Revalidated after JSON repair'))
+                    notes.append(dict(field=None, severity='minor', reason='Revalidated after JSON repair'))
                 result['validation_notes'] = notes
                 record['validation_notes'] = notes
                 record['issues']=issues
@@ -258,8 +257,7 @@ def extract(source,model,profile):
                     from .metadata_aliases import normalise
                     parsed,alias_changes=normalise(parsed,profile)
                     any_values=any(item is not None and item.get('value') not in ([],None,'') for item in parsed.values())
-                    requires_review=any(parsed[f['name']] is not None and not field_auto_accept(f) for f in profile['fields'])
-                    result.update(metadata=parsed,alias_changes=alias_changes,issues=[],status='unknown' if not any_values else 'needs_review' if requires_review else 'extracted')
+                    result.update(metadata=parsed,alias_changes=alias_changes,issues=[],status='unknown' if not any_values else 'extracted')
                     record['outcome']='valid';result['attempts'].append(dict(record,seconds=time.perf_counter()-call_started));break
                 previous=parsed
                 prompt=base+[{'role':'user','content':'Correct these validation errors using only the original excerpts: '+canonical(issues)}];kind='targeted_retry'

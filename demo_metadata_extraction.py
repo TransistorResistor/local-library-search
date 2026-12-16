@@ -190,7 +190,8 @@ def write_report(directory,run):
         if link:parts+=['<p><a href="'+esc(link)+'">Open original file / source</a></p>']
         parts+=['<p>Status: '+esc(result['status'])+'; evaluated '+esc(result.get('evaluated_chars',0))+' / '+esc(source['total_chars'])+' indexed characters. '+('FULL indexed text.' if result.get('full_indexed_text') else 'PARTIAL text; middle content may be omitted.')+'</p>',
                 '<p>Document hash: '+esc(source['text_hash'])+'</p><pre>'+esc(json.dumps(result.get('metadata',{'error':result.get('error')}),ensure_ascii=False,indent=2))+'</pre>',
-                '<p>Validation issues: '+esc(result.get('validation_issues',[]))+'</p>']
+                '<p>Validation issues: '+esc(result.get('validation_issues',[]))+'</p>',
+                '<p>Warnings: '+esc(result.get('validation_notes',[]))+'</p>']
         if 'committed_fields' in result:parts+=['<p>Committed fields: '+esc(result['committed_fields'])+'; preserved manual fields: '+esc(result.get('preserved_manual_fields',[]))+'</p>']
         if result.get('attempts'):parts+=['<details><summary>JSON recovery attempts and exact requests</summary><pre>'+esc(json.dumps(result['attempts'],ensure_ascii=False,indent=2))+'</pre></details>']
         for excerpt in result.get('excerpts',[]):
