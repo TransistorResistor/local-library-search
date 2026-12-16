@@ -310,6 +310,11 @@ class MetadataApp:
         text=('Manual correction: inherited evidence is replaced. The value does not need to occur in the text.\n\n' if manual else '')+'Supporting quotes for this field:\n'+json.dumps(quotes,ensure_ascii=False,indent=2)+'\n\nOriginal excerpts (retained for history):\n'
         changes=[change for change in self.record.get('alias_changes',[]) if change['field']==self.field['name'] and isinstance(item,dict) and item.get('value')==change['canonical']]
         if changes:text='Alias mapping (original → preferred):\n'+json.dumps(changes,ensure_ascii=False,indent=2)+'\n\n'+text
+        attempts = json.loads(self.record['job']['attempts'])
+        notes = next((a['validation_notes'] for a in reversed(attempts) if 'validation_notes' in a), [])
+        for note in notes:
+            if note['field'] in (None, self.field['name']):
+                text = json.dumps(note, ensure_ascii=False, indent=2) + '\n\n' + text
         for excerpt in self.record['excerpts']:text+='\n'+excerpt['excerpt_id']+' · pages '+str(excerpt.get('pages',[]))+'\n'+excerpt['text']+'\n'
         self._text(self.evidence,text);ids=[e['excerpt_id'] for e in self.record['excerpts']];self.excerpt_box.configure(values=ids)
         if ids:self.excerpt.set(ids[0])

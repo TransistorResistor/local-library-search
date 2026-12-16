@@ -100,7 +100,11 @@ def date_interval(item):
     return start,end
 
 
-def parse_and_validate(raw,profile,excerpts):
+def parse_and_validate(raw,profile,excerpts,notes=None):
+    from .metadata_quotes import locate
+    cache = {}
+    if notes is None:
+        notes = []
     text=raw.rsplit('</think>',1)[-1].strip()
     if text.startswith('```'):text=re.sub(r'^```(?:json)?\s*|\s*```$','',text).strip()
     value=json.loads(text,object_pairs_hook=unique_object,parse_constant=lambda value:(_ for _ in ()).throw(ValueError('Non-finite JSON number')))
@@ -116,7 +120,7 @@ def parse_and_validate(raw,profile,excerpts):
             if not isinstance(evidence,list) or len(evidence)>8:raise ValueError('Evidence must be a list of at most 8 quotes')
             if field.get('evidence',not field.get('generated',False)) and not evidence:raise ValueError('Missing evidence')
             for quote in evidence:
-                if not isinstance(quote,dict) or set(quote)!={'excerpt_id','quote'} or not isinstance(quote['quote'],str) or not quote['quote'].strip() or quote['quote'] not in available.get(quote['excerpt_id'],''):raise ValueError('Evidence quote not present in specified excerpt')
+                locate(quote, available, cache, name, notes)
             kind=field['type'];content=item['value']
             if kind=='string' and (not isinstance(content,str) or not content.strip()):raise ValueError('Expected nonempty string')
             if kind=='number' and (type(content) not in (int,float) or not math.isfinite(content)):raise ValueError('Expected finite number')
@@ -141,3 +145,13 @@ def parse_and_validate(raw,profile,excerpts):
                 if any(v not in field['enum'] for v in (checked_content if kind=='string_list' else [checked_content])):raise ValueError('Value outside allowed enum')
         except (ValueError,TypeError,KeyError) as error:issues.append(name+': '+str(error))
     return value,issues
+
+
+def field_auto_accept(field):
+    """Default validated extraction to accepted, with opt-outs for sensitive fields."""
+    if "auto_accept" in field:
+        return field["auto_accept"]
+    return field["name"].casefold() not in {
+        "marking", "security_marking", "classification_marking", "handling_marking",
+        "marking_class", "marking_caveats",
+    }

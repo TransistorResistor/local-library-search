@@ -15,6 +15,37 @@ from local_search.search import SearchSession
 
 
 class PhaseOneTests(unittest.TestCase):
+    def test_partial_acceptance_and_quote_recovery(self):
+        import json
+        from local_search.metadata import extract
+        from local_search.metadata_profile import validate_profile
+        from local_search.metadata_store import commit_result
+        with TemporaryDirectory() as folder:
+            self.library.path = Path(folder) / 'trial.db'
+            _migrate(self.library, apply=True)
+        fields = ['publisher', 'marking', 'amount']
+        profile = validate_profile(dict(name='mixed', max_attempts=2, fields=[
+            dict(name=name, type='string') for name in fields]))
+        text = 'ABC\nEngineering\nInternal\nTotal 150'
+        with self.db:
+            self.library.put('docs','1','Report','report.pdf',[{'text': text}])
+            ident = enqueue(self.db, 1, register(self.db, profile))
+        job = dict(self.db.execute('SELECT * FROM metadata_jobs WHERE id=?', (ident,)).fetchone())
+        def item(value):
+            return dict(value=value, evidence=[dict(excerpt_id='wrong', quote=value)])
+        data = dict(zip(fields, map(item, ['ABC Engineering', 'Internal', 'Total 151'])))
+        model = SimpleNamespace(context=8192, output=512, count=lambda _: 20)
+        model.complete = lambda _: {'choices':[{'text': json.dumps(data)}]}
+        excerpts = [dict(excerpt_id='E1', text=text, start_char=0)]
+        with patch('local_search.metadata.prepare', return_value=([], excerpts)):
+            result = extract(dict(source_id=1,total_chars=len(text)), model, profile)
+        self.assertEqual(commit_result(self.library,job,result,profile), 'needs_review')
+        self.assertEqual(dict(self.db.execute('SELECT field,status FROM metadata_values')),
+                         {'publisher':'accepted', 'marking':'needs_review'})
+        self.assertEqual(result['metadata']['publisher']['evidence'][0],
+                         dict(excerpt_id='E1',quote='ABC\nEngineering'))
+        self.assertTrue(result['issues'][0].startswith('amount:'))
+
     def setUp(self):
         self.library = Library.__new__(Library)
         self.library.path = Path("in-memory-test.db")

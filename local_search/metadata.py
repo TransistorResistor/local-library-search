@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from .inference_server import InferenceServerError
 from .metadata_progress import ExtractionProgress, emit_progress
+from .metadata_profile import field_auto_accept
 from .metadata_profile import load_profile,validate_profile,profile_hash,instructions,schema_for,parse_and_validate,canonical
 from .metadata_store import inspect,migrate,migrated,register,enqueue,commit_result
 from .metadata_resolver import BACKFILL_SUFFIX, protected_fields, backfill_coverage
@@ -246,17 +247,19 @@ def extract(source,model,profile):
                 if timed_out.is_set():raise TimeoutError('Per-item time budget exhausted')
                 if model.cancel_event.is_set():result['status']='cancelled';break
                 if response['choices'][0].get('finish_reason')=='length':raise ValueError('Truncated output; retry extraction with a smaller bounded answer')
-                parsed,issues=parse_and_validate(raw,profile,excerpts)
+                notes = []
+                parsed,issues=parse_and_validate(raw,profile,excerpts,notes)
+                if repaired:
+                    notes.append(dict(field=None, reason='Revalidated after JSON repair'))
+                result['validation_notes'] = notes
+                record['validation_notes'] = notes
                 record['issues']=issues
                 if not issues:
-                    changed=previous is not None and parsed!=previous and kind=='format_repair'
                     from .metadata_aliases import normalise
                     parsed,alias_changes=normalise(parsed,profile)
                     any_values=any(item is not None and item.get('value') not in ([],None,'') for item in parsed.values())
-                    requires_review=repaired or changed or any(parsed[f['name']] is not None and not f.get('auto_accept',False) for f in profile['fields'])
+                    requires_review=any(parsed[f['name']] is not None and not field_auto_accept(f) for f in profile['fields'])
                     result.update(metadata=parsed,alias_changes=alias_changes,issues=[],status='unknown' if not any_values else 'needs_review' if requires_review else 'extracted')
-                    if changed:result['review_reason']='Formatting repair changed parsed values'
-                    elif repaired:result['review_reason']='Repaired JSON requires review; preservation cannot be proven for malformed input'
                     record['outcome']='valid';result['attempts'].append(dict(record,seconds=time.perf_counter()-call_started));break
                 previous=parsed
                 prompt=base+[{'role':'user','content':'Correct these validation errors using only the original excerpts: '+canonical(issues)}];kind='targeted_retry'
@@ -276,7 +279,7 @@ def extract(source,model,profile):
                     kind='targeted_retry';prompt=base+[{'role':'user','content':'The last attempt was incomplete. Return a concise complete object; use null for unsupported fields.'}]
             result['attempts'].append(dict(record,seconds=time.perf_counter()-call_started))
             if timed_out.is_set():break
-        if result['status']=='needs_review' and result.get('issues'):result['review_reason']='Validation issues remain; acceptance is blocked'
+        if result['status']=='needs_review' and result.get('issues'):result['review_reason']='Review flagged fields. Valid auto-accept fields are saved independently.'
     finally:
         timer.cancel()
         if had_cancel_event:model.cancel_event=external_cancel
@@ -365,7 +368,7 @@ def apply_report(library,directory,apply=False,accept_reviewed=False,force=False
     outcomes=[]
     for index,selected in enumerate(manifest['selected'],1):
         report=json.loads((directory/('item-'+str(index))/'results.json').read_text('utf-8'))['results'][0]
-        if report['status'] not in ('extracted','needs_review','unknown') or report.get('issues'):
+        if report['status'] not in ('extracted','needs_review','unknown'):
             outcomes.append({'source_id':selected['source_id'],'status':'skipped_invalid'});continue
         try:current=read_source(library.path,selected['source_id'])
         except ValueError:
@@ -375,8 +378,10 @@ def apply_report(library,directory,apply=False,accept_reviewed=False,force=False
         for excerpt in report.get('excerpts',[]):
             actual=library.db.execute('SELECT substr(text,?,?) FROM documents WHERE id=?',(excerpt['start_char']+1,len(excerpt['text']),current['doc_id'])).fetchone()[0]
             if actual!=excerpt['text']:raise ValueError('Review excerpt no longer matches the indexed source')
-        _,issues=parse_and_validate(canonical(report['metadata']),profile,report.get('excerpts',[]))
-        if issues:raise ValueError('Review metadata fails revalidation: '+canonical(issues))
+        parsed,issues=parse_and_validate(canonical(report['metadata']),profile,report.get('excerpts',[]))
+        if issues and (report['status'] != 'needs_review' or issues != report.get('issues')):
+            raise ValueError('Review metadata fails revalidation: '+canonical(issues))
+        report['metadata'] = parsed
         outcome={'source_id':selected['source_id'],'status':'ready'}
         if apply:
             with library.db:
@@ -386,7 +391,7 @@ def apply_report(library,directory,apply=False,accept_reviewed=False,force=False
                     outcomes.append(dict(outcome,status='already_processed',job_id=job_id));continue
                 job['model_hash']=model_fingerprint(report.get('model',{}))
                 library.db.execute('UPDATE metadata_jobs SET model_hash=? WHERE id=?',(job['model_hash'],job_id))
-            if accept_reviewed and report['status']!='unknown':report['status']='accepted'
+            if accept_reviewed and not issues and report['status']!='unknown':report['status']='accepted'
             report['applied_from_dry_run']=True
             outcome.update(status=commit_result(library,job,report,profile),job_id=job_id)
         outcomes.append(outcome)

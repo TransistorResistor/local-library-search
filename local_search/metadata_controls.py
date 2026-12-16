@@ -13,6 +13,7 @@ import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
 from tkinter.scrolledtext import ScrolledText
 from .metadata_progress import PREFIX, format_progress
+from .metadata_profile import field_auto_accept
 from .metadata_profile import load_profile,validate_profile,TYPES
 
 
@@ -145,7 +146,7 @@ class ProfileEditor:
         self.name=tk.StringVar(value=self.profile['name']);ttk.Label(self.window,text='Profile name').pack(anchor='w',padx=12);ttk.Entry(self.window,textvariable=self.name).pack(fill='x',padx=12)
         ttk.Label(self.window,text='Instructions for all fields').pack(anchor='w',padx=12,pady=(8,0));self.instructions=ScrolledText(self.window,height=4,wrap='word');self.instructions.pack(fill='x',padx=12);self.instructions.insert('end',self.profile['instructions'])
         self.fields=tk.Listbox(self.window,height=6);self.fields.pack(fill='x',padx=12,pady=8);self.fields.bind('<<ListboxSelect>>',self.select)
-        self.field_name=tk.StringVar();self.kind=tk.StringVar(value='string');self.enum=tk.StringVar();self.maximum=tk.StringVar(value='12');self.evidence=tk.BooleanVar(value=True);self.generated=tk.BooleanVar();self.accept=tk.BooleanVar();self.scoped=tk.BooleanVar()
+        self.field_name=tk.StringVar();self.kind=tk.StringVar(value='string');self.enum=tk.StringVar();self.maximum=tk.StringVar(value='12');self.evidence=tk.BooleanVar(value=True);self.generated=tk.BooleanVar();self.accept=tk.BooleanVar(value=True);self.scoped=tk.BooleanVar()
         frame=ttk.Frame(self.window,padding=12);frame.pack(fill='x');frame.columnconfigure(1,weight=1)
         for row,(label,var) in enumerate([('Field name (lowercase_with_underscores)',self.field_name),('Type',self.kind),('Allowed values (comma-separated, optional)',self.enum),('Maximum list items',self.maximum)]):
             ttk.Label(frame,text=label).grid(row=row,column=0,sticky='w');widget=ttk.Combobox(frame,textvariable=var,values=TYPES,state='readonly') if var is self.kind else ttk.Entry(frame,textvariable=var);widget.grid(row=row,column=1,sticky='ew',pady=3)
@@ -182,7 +183,7 @@ class ProfileEditor:
         self.loading=True
         field=self.profile['fields'][selected[0]];self.field_name.set(field['name']);self.kind.set(field['type']);self.enum.set(', '.join(field.get('enum',[])));self.maximum.set(str(field.get('max_items',12)))
         self.active_aliases=copy.deepcopy(field.get('aliases',{}));self.alias_count.set(str(len(self.active_aliases))+' alias rules')
-        for key,var in [('evidence',self.evidence),('generated',self.generated),('auto_accept',self.accept),('scoped',self.scoped)]:var.set(field.get(key,False))
+        for key,var in [('evidence',self.evidence),('generated',self.generated),('auto_accept',self.accept),('scoped',self.scoped)]:var.set(field_auto_accept(field) if key=='auto_accept' else field.get(key,False))
         self.prompt.delete('1.0','end');self.prompt.insert('end',field.get('prompt',''));self.prompt.edit_modified(False);self.loading=False
 
     def update(self):
