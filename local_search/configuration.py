@@ -6,6 +6,20 @@ from pathlib import Path
 def configuration(path):
     path=Path(path).resolve();data=json.loads(path.read_text('utf-8'))
     if not isinstance(data.get('sources'),list):raise ValueError('Configuration requires a sources list')
+    from urllib.parse import urlsplit
+    options=data.get('embeddings',{})
+    for key in ('gguf_path','server_executable','torch_lib'):
+        if options.get(key):
+            options[key]=str((path.parent/Path(options[key]).expanduser()).resolve())
+    if options.get('gguf_path'):
+        if Path(options['gguf_path']).suffix.lower()!='.gguf':
+            raise ValueError('Choose a GGUF embedding model')
+        if type(options.get('gpu_layers',0)) is not int or options.get('gpu_layers',0)<-1:
+            raise ValueError('Embedding GPU layers must be -1 or greater')
+    elif any(source.get('section_embeddings') for source in data['sources']):
+        endpoint=urlsplit(options.get('url',''))
+        if endpoint.scheme not in ('http','https') or endpoint.hostname not in ('localhost','127.0.0.1','::1') or not options.get('model'):
+            raise ValueError('Section embeddings require a loopback embeddings.url and a model')
     names=[]
     for source in data['sources']:
         if source.get('type') not in ('folder','clipper'):raise ValueError('Source type must be folder or clipper')
@@ -19,12 +33,19 @@ def configuration(path):
                 from .attachments import validate_service_url
                 source['service_url'] = validate_service_url(source['service_url'])
         if source.get('refresh_mode','quick') not in ('quick','full'):raise ValueError('refresh_mode must be quick or full')
+        exclusions=source.get('exclude_dirs',[])
+        if not isinstance(exclusions,list) or any(
+                not isinstance(name,str) or not name.strip() or name in ('.','..')
+                or '/' in name or chr(92) in name for name in exclusions):
+            raise ValueError('exclude_dirs must be a list of directory names')
         policy=source.get('refresh_policy','every')
         if policy not in ('every','scheduled','manual'):
             raise ValueError('refresh_policy must be every, scheduled or manual')
         hours=source.get('refresh_interval_hours')
         if policy=='scheduled' and (type(hours) not in (int,float) or not 0 < hours <= 87600):
             raise ValueError('Scheduled sources require refresh_interval_hours above 0 and at most 87600')
+        if type(source.get('section_embeddings',False)) is not bool:
+            raise ValueError('section_embeddings must be true or false')
         names.append(source['name'])
         source['path']=str((path.parent/Path(source['path']).expanduser()).resolve())
         if source.get('ascii_ratio',.8)<0 or source.get('ascii_ratio',.8)>1:raise ValueError('ascii_ratio must be 0..1')

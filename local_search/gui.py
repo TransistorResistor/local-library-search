@@ -145,8 +145,8 @@ class App(SourceActionsView, ConversationsView):
         ttk.Label(preferences,text=f'Settings file: {self.path}',wraplength=760).pack(anchor='w')
         source_box=ttk.Frame(library_page);source_box.pack(fill='both',expand=True,pady=8)
         source_box.columnconfigure(0,weight=1);source_box.rowconfigure(0,weight=1)
-        self.source_tree=ttk.Treeview(source_box,columns=('name','type','path','snapshot','policy','checked'),show='headings',height=7,selectmode='browse')
-        for name,label,width in [('name','Collection',120),('type','Type',80),('path','Source path',265),('snapshot','Snapshot',85),('policy','Refresh policy',155),('checked','Last successfully checked',165)]:
+        self.source_tree=ttk.Treeview(source_box,columns=('name','type','path','snapshot','policy','checked','duration','candidates','embeddings'),show='headings',height=7,selectmode='extended')
+        for name,label,width in [('name','Collection',120),('type','Type',80),('path','Source path',265),('snapshot','Snapshot',85),('policy','Refresh policy',155),('checked','Last successfully checked',165),('duration','Duration',85),('candidates','Candidates',95),('embeddings','Embeddings',90)]:
             self.source_tree.heading(name,text=label);self.source_tree.column(name,width=width)
         self.source_tree.grid(row=0,column=0,sticky='nsew')
         down=ttk.Scrollbar(source_box,orient='vertical',command=self.source_tree.yview);down.grid(row=0,column=1,sticky='ns')
@@ -160,7 +160,9 @@ class App(SourceActionsView, ConversationsView):
         self.button(row,'Toggle closed snapshot',self.toggle_snapshot,side='left',padx=5)
         refresh_row=ttk.Frame(library_page);refresh_row.pack(fill='x',pady=4)
         self.button(refresh_row,'Set refresh policy…',self.set_source_refresh_policy,side='left')
-        self.button(refresh_row,'Refresh selected source',self.refresh_selected_source,side='left',padx=5)
+        self.button(refresh_row,'Refresh selected sources',self.refresh_selected_source,side='left',padx=5)
+        self.button(refresh_row,'Set folder exclusions…',self.set_folder_exclusions,side='left')
+        self.button(refresh_row,'Toggle section embeddings',self.toggle_section_embeddings,side='left',padx=5)
         ttk.Label(library_page,text='Closed snapshot is only for a stopped clipper. Live WAL/journal files are refused.',wraplength=760).pack(anchor='w',pady=4)
         model=ttk.LabelFrame(model_page,text='Inference model',padding=8);model.pack(fill='x',pady=8);model.columnconfigure(1,weight=1)
         cfg=self.raw.get('model',{})
@@ -210,6 +212,13 @@ class App(SourceActionsView, ConversationsView):
                                       (8,'Startup timeout seconds','startup_seconds',60)]:
             self.entry(rank,row,label,'rerank_'+key,cfg.get(key,default))
         ttk.Label(rank,text='Ranks FTS passages against your question. Manual searches use it when a Rank results for question is entered. Newest-first bypasses scoring. CUDA shares VRAM with the GGUF and display.',wraplength=720).grid(row=9,column=0,columnspan=3,sticky='w',pady=5)
+        embed_box=ttk.LabelFrame(rank_page,text='Local section embeddings',padding=8)
+        embed_box.pack(fill='x',pady=8)
+        embed_box.columnconfigure(1,weight=1)
+        embedding_cfg=self.raw.get('embeddings',{})
+        self.entry(embed_box,0,'Embedding GGUF','embedding_gguf',embedding_cfg.get('gguf_path',''),'file')
+        self.entry(embed_box,1,'llama-server executable (optional)','embedding_executable',embedding_cfg.get('server_executable',''),'exe')
+        self.entry(embed_box,2,'Embedding GPU layers','embedding_gpu_layers',embedding_cfg.get('gpu_layers',0))
         actions=self.setup_actions
         self.button(actions,'Save settings',self.save,side='left')
         self.button(actions,'Refresh index',self.ingest,side='left',padx=5)
@@ -224,10 +233,11 @@ class App(SourceActionsView, ConversationsView):
     def draw_sources(self):
         self.source_tree.delete(*self.source_tree.get_children())
         from contextlib import closing
-        from .ingest import last_source_refresh
+        from .ingest import last_source_metrics, last_source_refresh
         from .metadata import database_path
         from .sqlite_paths import connect_readonly
         checked={}
+        metrics={}
         try:
             path=database_path(self.cfg())
             if path.is_file():
@@ -235,6 +245,7 @@ class App(SourceActionsView, ConversationsView):
                     for source in self.sources:
                         resolved={**source,'path':str((self.path.parent/Path(source['path']).expanduser()).resolve())}
                         checked[source['name']]=last_source_refresh(db,resolved)
+                        metrics[source['name']]=last_source_metrics(db,resolved)
         except (ValueError, OSError, __import__('sqlite3').Error):
             pass
         for i,source in enumerate(self.sources):
@@ -243,11 +254,17 @@ class App(SourceActionsView, ConversationsView):
             stamp=checked.get(source['name'])
             last=time.strftime('%Y-%m-%d %H:%M',time.localtime(stamp)) if stamp is not None else '—'
             snapshot='export' if source.get('network_mode')=='export' else 'yes' if source.get('closed_snapshot') or source.get('network_mode')=='closed_snapshot' else 'no'
-            self.source_tree.insert('', 'end',iid=str(i),values=(source['name'],source['type'],source['path'],snapshot,label,last))
+            summary=metrics.get(source['name'],{})
+            duration=f"{summary['refresh_seconds']:.1f} s" if 'refresh_seconds' in summary else '—'
+            self.source_tree.insert('', 'end',iid=str(i),values=(
+                source['name'],source['type'],source['path'],snapshot,label,last,
+                duration,summary.get('candidate_count','—'),'On' if source.get('section_embeddings') else 'Off'))
 
     def set_source_refresh_policy(self):
         selected=self.source_tree.selection()
-        if not selected:return
+        if len(selected)!=1:
+            self.status.set('Select one source to edit its refresh policy.')
+            return
         source=self.sources[int(selected[0])]
         policy=simpledialog.askstring('Refresh policy','Enter every, scheduled, or manual (on demand).',
                                       initialvalue=source.get('refresh_policy','every'),parent=self.root)
@@ -266,9 +283,37 @@ class App(SourceActionsView, ConversationsView):
         self.draw_sources()
         self.status.set('Save Settings to apply the refresh policy.')
 
+    def toggle_section_embeddings(self):
+        selected=self.source_tree.selection()
+        if not selected:return
+        sources=[self.sources[int(item)] for item in selected]
+        enabled=not all(source.get('section_embeddings',False) for source in sources)
+        for source in sources:
+            source['section_embeddings']=enabled
+        self.draw_sources()
+        self.status.set('Save Settings to apply the section embedding selection.')
+
+    def set_folder_exclusions(self):
+        selected=self.source_tree.selection()
+        if len(selected)!=1 or self.sources[int(selected[0])]['type']!='folder':
+            self.status.set('Select one PDF folder source to edit exclusions.')
+            return
+        source=self.sources[int(selected[0])]
+        value=simpledialog.askstring(
+            'Folder exclusions',
+            'Enter directory names separated by commas. Matches at any depth are removed from search on the next successful scan.',
+            initialvalue=', '.join(source.get('exclude_dirs',[])),parent=self.root)
+        if value is None:return
+        names=[name.strip() for name in value.split(',') if name.strip()]
+        if any(name in ('.','..') or '/' in name or chr(92) in name for name in names):
+            messagebox.showerror('Folder exclusions','Enter directory names without paths.',parent=self.root)
+            return
+        source['exclude_dirs']=names
+        self.status.set('Save Settings to apply folder exclusions.')
+
     def refresh_selected_source(self):
         selected=self.source_tree.selection()
-        if selected:self.ingest(selected=[self.sources[int(selected[0])]['name']])
+        if selected:self.ingest(selected=[self.sources[int(item)]['name'] for item in selected])
 
 
     def add_source(self,kind):
@@ -281,11 +326,12 @@ class App(SourceActionsView, ConversationsView):
 
     def remove_source(self):
         selected=self.source_tree.selection()
-        if selected:self.sources.pop(int(selected[0]));self.draw_sources()
+        if len(selected)==1:self.sources.pop(int(selected[0]));self.draw_sources()
+        elif selected:self.status.set('Select one source to stop updating it.')
 
     def toggle_snapshot(self):
         selected=self.source_tree.selection()
-        if selected:
+        if len(selected)==1:
             source=self.sources[int(selected[0])]
             if source['type']=='clipper':source['closed_snapshot']=not source.get('closed_snapshot',False);self.draw_sources()
 
@@ -307,6 +353,16 @@ class App(SourceActionsView, ConversationsView):
             if not 1<=cache_mb<=1024:raise ValueError('Database cache must be 1..1024 MiB per connection.')
             if interval!=0 and interval<10:raise ValueError('Auto-refresh must be 0 or at least 10 seconds.')
             data={**self.raw,'database':self.vars['database'].get(),'refresh_seconds':interval,'sources':self.sources,'model':{**self.raw.get('model',{}),**model}}
+            embeddings={**self.raw.get('embeddings',{})}
+            for option,var in [('gguf_path','embedding_gguf'),('server_executable','embedding_executable')]:
+                value=self.vars[var].get().strip()
+                if value:embeddings[option]=value
+                else:embeddings.pop(option,None)
+            embeddings['gpu_layers']=int(self.vars['embedding_gpu_layers'].get())
+            if embeddings.get('gguf_path') and Path(embeddings['gguf_path']).suffix.lower()!='.gguf':
+                raise ValueError('Choose a GGUF embedding model.')
+            if embeddings['gpu_layers'] < -1:raise ValueError('Embedding GPU layers must be -1 or greater.')
+            data['embeddings']=embeddings
             data['database_options']={'cache_mb':cache_mb}
             note_tokens=int(self.vars['note_tokens'].get())
             if not 64<=note_tokens<=32768:raise ValueError('Notebook budget must be 64..32768 tokens.')
@@ -552,6 +608,7 @@ class App(SourceActionsView, ConversationsView):
     def get_library(self, config):
         previous = self.library_session.library
         library = self.library_session.open(config)
+        library.embedding_config = config
         if library is not previous:
             self.manual_searcher = None
         state = self.manager.status() if self.manager else None

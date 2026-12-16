@@ -43,6 +43,48 @@ class PhaseOneTests(unittest.TestCase):
         self.assertNotIn('section', legacy['locations'][0])
         self.assertEqual(self.library.context(legacy['passage_id'])['page'], 7)
 
+
+    def test_heading_shortlist_finds_body_and_preserves_exact_search(self):
+        from local_search.ingest import clip_document
+        query = '"transitional exemptions"'
+        expected = 'This requirement does not apply to equipment installed before 2018.'
+        for collection, body in [('clips', expected), ('other', 'Other equipment qualifies.')]:
+            text, sections = clip_document({
+                'content_html': f'<h1>Transitional exemptions</h1><p>{body}</p><h1>Scope</h1><p>Unrelated.</p>'
+            })
+            with self.db:
+                self.library.put(collection, '1', 'Guide', f'https://example.org/{collection}',
+                                 [{'text':text}], detail={'sections':sections})
+        config = SimpleNamespace(enabled=True, candidates=4, top_k=2, device='cpu', max_pair_tokens=512)
+
+        def score(pairs, cancel):
+            return dict(scores=[float(expected in text) for _, text in pairs],
+                        pair_tokens=[10]*len(pairs), device='cpu', gpu_initialized=False)
+
+        session = SearchSession(self.library, SimpleNamespace(config=config, score=score),
+                                'What equipment is exempt?')
+        args = dict(query=query, collection='clips', limit=1)
+        baseline = session.search(**args, search_scope='exhaustive')
+        self.assertEqual(baseline['results'][0]['text'], 'Transitional exemptions')
+        self.assertIsNone(baseline['next_offset'])
+        trial = session.search(**args)
+        hit = trial['results'][0]
+        self.assertEqual(hit['text'], expected)
+        self.assertEqual(hit['matched_via'], 'heading')
+        self.assertEqual(trial['total_unique_passages'], 1)
+        self.assertEqual(trial['rerank']['heading_candidates'], 1)
+        location = hit['locations'][0]
+        self.assertEqual(location['collection'], 'clips')
+        context = self.library.context(hit['passage_id'], source_id=location['source_id'],
+                                       start_char=location['start_char'])
+        self.assertIn(expected, context['text'])
+        self.assertNotIn('Unrelated', context['text'])
+        self.assertEqual(session.search(**args, offset=trial['next_offset'])['results'][0]['text'],
+                         baseline['results'][0]['text'])
+        excluded = session.search(query=query+' NOT "equipment"', collection='clips')
+        self.assertEqual(excluded['rerank']['heading_candidates'], 0)
+        self.assertEqual([h['text'] for h in excluded['results']], ['Transitional exemptions'])
+
     def test_pdf_outline_anchors_preserve_page_and_offsets(self):
         from local_search.document_structure import pdf_sections
         first = SimpleNamespace(title='Preparation', page=0)

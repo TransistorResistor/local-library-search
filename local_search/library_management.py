@@ -233,6 +233,7 @@ def configured_library(config):
             manager=ManagedLibrary(config['database'],root=config.get('library_sync',{}).get('local_root'),source_paths=[s['path'] for s in config['sources']])
         with Library(manager.path if manager else config['database'],**config.get('database_options',{})) as library:
             library.management=manager
+            library.embedding_config=config
             yield library
     finally:
         if manager:manager.close()

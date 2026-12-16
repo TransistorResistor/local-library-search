@@ -95,3 +95,9 @@ def normalise_search(args):
     args['query']=compile_query(args.pop('query',None),args.pop('input_mode','advanced'),**fields)
     for key,value in {'date_field':'added_at','after':None,'before':None,'collection':None,'sort':'relevance','exact_count':True}.items():args.setdefault(key,value)
     return args
+
+
+def supports_heading_expansion(query):
+    """Expand positive term/phrase queries without changing exclusion or NEAR semantics."""
+    unquoted = re.sub(r'"(?:[^"]|"")*"', '', query)
+    return not re.search(r'\b(?:NOT|NEAR)\b|[:{}^*]', unquoted)

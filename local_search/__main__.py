@@ -17,12 +17,15 @@ def main():
     ingest.add_argument('--verify',action='store_true',help='Hash all PDFs even when file attributes match')
     ingest.add_argument('--source',action='append',help='Refresh this collection now, regardless of policy. Repeat to select multiple.')
     ingest.add_argument('--all-sources',action='store_true',help='Refresh every source regardless of policy')
+    embeddings=sub.add_parser('embed-update',help='Update section vectors for opted-in collections')
+    embeddings.add_argument('--source',action='append')
     sub.add_parser('status')
     cat=sub.add_parser('catalog');cat.add_argument('--offset',type=int,default=0);cat.add_argument('--limit',type=int,default=20);cat.add_argument('--status');cat.add_argument('--title-query')
     cat.add_argument('--input-mode',choices=('simple','advanced'),default='advanced')
     search=sub.add_parser('search');search.add_argument('query');search.add_argument('--limit',type=int,default=5);search.add_argument('--offset',type=int,default=0)
     search.add_argument('--after');search.add_argument('--before');search.add_argument('--date-field',choices=('added_at','modified_at','published_at'),default='added_at');search.add_argument('--sort',choices=('relevance','newest'),default='relevance');search.add_argument('--collection');search.add_argument('--no-count',action='store_true',help='Skip the exact total; retain pagination')
     search.add_argument('--input-mode',choices=('simple','advanced'),default='advanced',help='Simple quotes literal words/phrases; advanced preserves raw FTS5 (CLI default)')
+    search.add_argument('--no-semantic',action='store_true',help='Compare ranked search using keywords and headings only')
     search.add_argument('--relevance-question',help='Rerank FTS candidates against this question (requires enabled reranker)')
     doc=sub.add_parser('document');doc.add_argument('doc_id',type=int);doc.add_argument('--start-char',type=int,default=0);doc.add_argument('--count-chars',type=int,default=4000)
     context=sub.add_parser('context');context.add_argument('passage_id',type=int);context.add_argument('--doc-id',type=int);context.add_argument('--radius-chars',type=int,default=1000)
@@ -75,6 +78,9 @@ def main():
             if args.command=='library-adopt':
                 library.close();result=library.management.adopt_published(preserve_pending=args.preserve_local)
             else:result=library.management.sync() if args.command=='library-sync' else library.management.status()
+        elif args.command=='embed-update':
+            from .embeddings import update
+            result=update(library,config,args.source)
         elif args.command=='status':result=library.status()
         elif args.command=='catalog':result=library.catalog(args.offset,args.limit,args.status,args.title_query,args.input_mode)
         elif args.command=='shared-metadata':
@@ -97,6 +103,7 @@ def main():
                 ranker = Reranker(options)
             try:
                 session = SearchSession(library, ranker, args.relevance_question)
+                session.semantic_enabled = not args.no_semantic
                 result = session.search(query=args.query, limit=args.limit, offset=args.offset,
                     date_field=args.date_field, after=args.after, before=args.before,
                     collection=args.collection, sort=args.sort, exact_count=not args.no_count,

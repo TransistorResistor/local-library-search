@@ -34,6 +34,11 @@ CREATE TABLE IF NOT EXISTS sources(
  byte_hash TEXT, added_at TEXT, added_basis TEXT, modified_at TEXT, published_at TEXT,
  date_precision TEXT, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
  status TEXT NOT NULL, detail TEXT NOT NULL, UNIQUE(collection,source_key));
+CREATE TABLE IF NOT EXISTS section_vectors(
+ source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+ model TEXT NOT NULL, doc_hash TEXT NOT NULL, structure TEXT NOT NULL,
+ start_char INTEGER NOT NULL, end_char INTEGER NOT NULL, text_hash TEXT NOT NULL,
+ vector BLOB NOT NULL, PRIMARY KEY(source_id,model,start_char));
 CREATE INDEX IF NOT EXISTS sources_doc ON sources(doc_id);
 CREATE INDEX IF NOT EXISTS sources_dates ON sources(added_at,published_at);
 CREATE VIRTUAL TABLE IF NOT EXISTS title_fts USING fts5(title,tokenize='porter unicode61');
@@ -89,7 +94,15 @@ class Library:
         self.db.commit()
         self.setup_seconds=time.perf_counter()-started
 
+    def close_embedding_server(self):
+        server=getattr(self,'embedding_server',None)
+        self.embedding_server=None
+        self.embedding_server_key=None
+        if server is not None:
+            server.close()
+
     def close(self):
+        self.close_embedding_server()
         if hasattr(self,'db'):self.db.close()
         if hasattr(self,'guard'):self.guard.close()
         self.closed=True
@@ -191,12 +204,7 @@ class Library:
         if collection:clauses.append('s.collection=?');params.append(collection)
         return ' AND '.join(clauses),params
 
-    def search(self,query=None,limit=5,offset=0,date_field='added_at',after=None,before=None,collection=None,sort='relevance',exact_count=True,input_mode='advanced',*,source_kind=None,**structured):
-        started=time.perf_counter()
-        query=compile_query(query,input_mode,**structured)
-        if collection is not None and not isinstance(collection,str):raise ValueError('collection must be a string')
-        if sort not in ('relevance','newest'):raise ValueError('sort must be relevance or newest')
-        limit=max(1,min(20,int(limit)));offset=max(0,int(offset))
+    def search_filter(self, date_field, after, before, collection, source_kind):
         where,params=self.date_filter(date_field,after,before,collection)
         if source_kind not in (None,'pdf','webclip'):
             raise ValueError('Unknown source type')
@@ -204,6 +212,73 @@ class Library:
             where += " AND (s.added_basis='clipper_captured_at' OR json_extract(s.detail,'$.clip_id') IS NOT NULL)"
         elif source_kind == 'pdf':
             where += " AND s.added_basis IS NOT 'clipper_captured_at' AND json_extract(s.detail,'$.clip_id') IS NULL AND lower(s.locator) LIKE '%.pdf'"
+        return where, params
+
+    def heading_candidates(self, query, limit, exclude, *, date_field='added_at',
+                           after=None, before=None, collection=None, source_kind=None, **options):
+        """Match section titles and return a small set of exact passage occurrences."""
+        from contextlib import closing
+        from .query import supports_heading_expansion
+        if not supports_heading_expansion(query):
+            return []
+        where, params = self.search_filter(date_field, after, before, collection, source_kind)
+        sources = self.db.execute(f"""SELECT s.id,s.doc_id,s.title,s.locator,s.collection,
+            s.added_at,s.added_basis,s.modified_at,s.published_at,s.date_precision,
+            json_extract(s.detail,'$.sections') AS sections,
+            json_extract(s.detail,'$.refresh_error') AS refresh_error
+            FROM sources s WHERE {where} AND s.doc_id IS NOT NULL
+            AND json_type(s.detail,'$.sections')='array'""", params)
+        entries = []
+
+        def titles():
+            for row in sources:
+                source = dict(row)
+                sections = json.loads(source.pop('sections'))
+                for section in sections:
+                    entries.append((source, sections, section))
+                    yield (section['title'],)
+
+        # A disposable index avoids migrations and keeps expanded matches out of passage FTS.
+        with closing(sqlite3.connect(':memory:')) as headings:
+            headings.execute("CREATE VIRTUAL TABLE heading_fts USING fts5(title, tokenize='porter unicode61')")
+            headings.executemany("INSERT INTO heading_fts(title) VALUES (?)", titles())
+            matches = headings.execute("""SELECT rowid FROM heading_fts WHERE heading_fts MATCH ?
+                ORDER BY bm25(heading_fts),rowid LIMIT ?""", (query, max(12, limit*4))).fetchall()
+        seen = set(exclude)
+        results = []
+        for (ident,) in matches:
+            source, sections, section = entries[ident-1]
+            passages = self.db.execute("""SELECT p.id,p.text,l.page,l.start_char,l.end_char
+                FROM locations l JOIN passages p ON p.id=l.passage_id
+                WHERE l.doc_id=? AND l.start_char>=? AND l.start_char<? AND l.end_char<=?
+                ORDER BY l.start_char LIMIT 6""",
+                (source['doc_id'], section['start_char'], section['end_char'], section['end_char']))
+            added = 0
+            for row in passages:
+                if row['id'] in seen or canonical(row['text']).casefold() == canonical(section['title']).casefold():
+                    continue
+                seen.add(row['id'])
+                actual_section = section_at(sections, row['start_char'], row['end_char'])
+                location = dict(source, section=actual_section or section, page=row['page'],
+                                start_char=row['start_char'], end_char=row['end_char'])
+                location['source_id'] = location.pop('id')
+                results.append(dict(passage_id=row['id'], text=row['text'], locations=[location],
+                                    newest=source[date_field], location_count=1, matched_via='heading',
+                                    matched_heading=section['title']))
+                added += 1
+                if len(results) >= limit:
+                    return results
+                if added == 2:
+                    break
+        return results
+
+    def search(self,query=None,limit=5,offset=0,date_field='added_at',after=None,before=None,collection=None,sort='relevance',exact_count=True,input_mode='advanced',*,source_kind=None,**structured):
+        started=time.perf_counter()
+        query=compile_query(query,input_mode,**structured)
+        if collection is not None and not isinstance(collection,str):raise ValueError('collection must be a string')
+        if sort not in ('relevance','newest'):raise ValueError('sort must be relevance or newest')
+        limit=max(1,min(20,int(limit)));offset=max(0,int(offset))
+        where,params=self.search_filter(date_field,after,before,collection,source_kind)
         base=f'''FROM passage_fts JOIN passages p ON p.id=passage_fts.rowid
         WHERE passage_fts MATCH ? AND EXISTS(SELECT 1 FROM locations l JOIN sources s ON s.doc_id=l.doc_id
         WHERE l.passage_id=p.id AND {where})'''

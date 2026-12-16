@@ -48,15 +48,17 @@ def discover_folder(config,inventory,on_progress=None,on_failure=None,cancel_eve
     def onerror(error):
         inventory.scan_errors.append(str(error))
         if on_failure:on_failure(config['name'],getattr(error,'filename',None) or root,error,'SCAN ERROR')
+    excluded={os.path.normcase(name) for name in config.get('exclude_dirs',[])}
     for folder,dirs,files in os.walk(root,followlinks=False,onerror=onerror):
         check_cancel(cancel_event)
-        if on_progress:on_progress(folder,inventory.count)
-        dirs[:]=[d for d in dirs if not (Path(folder)/d).is_symlink() and not (hasattr(Path(folder)/d,'is_junction') and (Path(folder)/d).is_junction())]
-        for name in sorted(files):
+        dirs[:]=[d for d in dirs if os.path.normcase(d) not in excluded and not (Path(folder)/d).is_symlink() and not (hasattr(Path(folder)/d,'is_junction') and (Path(folder)/d).is_junction())]
+        for name in files:
             check_cancel(cancel_event)
-            path=Path(folder)/name
-            if path.suffix.lower()=='.pdf' and not path.is_symlink():inventory.add(str(path))
-            if on_progress:on_progress(folder,inventory.count)
+            if name.lower().endswith('.pdf'):
+                path=Path(folder)/name
+                if path.suffix and not path.is_symlink():
+                    inventory.add(str(path))
+        if on_progress:on_progress(folder,inventory.count)
 
 
 def file_hash(path,cancel_event=None):
@@ -153,6 +155,8 @@ def ingest_folder(library,config,extractor=extract_isolated,on_progress=None,on_
     try:pdf_version=importlib.metadata.version('pypdf')
     except importlib.metadata.PackageNotFoundError:pdf_version='unavailable'
     policy=sha(json.dumps([EXTRACT_VERSION,pdf_version,options],sort_keys=True))
+    processing_started=time.monotonic()
+    extraction_seconds=database_seconds=0.0
     seen=set();scan_errors=inventory.scan_errors;stats=dict(collection=collection,hashed=0,extracted=0,cached=0,unchanged=0,indexed=0,skipped=0,errors=0,removed=0)
     progress=Progress(collection,stats,on_progress,total=inventory.count);progress.emit('Starting',root,force=True)
     def failure(path,reason,kind='ERROR'):
@@ -162,7 +166,7 @@ def ingest_folder(library,config,extractor=extract_isolated,on_progress=None,on_
             path=Path(candidate)
             check_cancel(cancel_event)
             key=path.relative_to(root).as_posix();seen.add(key)
-            progress.emit('Checking file',path,force=True)
+            progress.emit('Checking file',path)
             created=None;modified=None;completed=False
             try:
                 stat=path.stat()
@@ -187,16 +191,23 @@ def ingest_folder(library,config,extractor=extract_isolated,on_progress=None,on_
                 if cached:result=json.loads(cached[0]);stats['cached']+=1
                 else:
                     progress.emit('Extracting PDF (up to 90s timeout)',path,force=True)
-                    result=extractor(path,options,cancel_event=cancel_event) if extractor is extract_isolated else extractor(path,options);stats['extracted']+=1
+                    extraction_started=time.monotonic()
+                    try:
+                        result=extractor(path,options,cancel_event=cancel_event) if extractor is extract_isolated else extractor(path,options)
+                    finally:
+                        extraction_seconds+=time.monotonic()-extraction_started
+                    stats['extracted']+=1
                     if file_hash(path,cancel_event)!=h:raise ValueError('File changed during extraction; retry next refresh')
                 if path.stat().st_mtime_ns!=stat.st_mtime_ns:raise ValueError('File changed during scan')
                 status='indexed' if result['segments'] else 'skipped'
                 progress.emit('Indexing cached text' if cached else 'Indexing extracted text',path,force=True)
+                write_started=time.monotonic()
                 with library.db:
                     if not cached:library.db.execute('INSERT OR REPLACE INTO extraction_cache VALUES(?,?,?)',(h,policy,json.dumps(result,ensure_ascii=False)))
                     library.put(collection,key,result.get('title') or path.stem,str(path),result['segments'],byte_hash=h,
                         added_at=created,added_basis='filesystem_creation' if created else None,modified_at=modified,status=status,
                         detail={**{k:v for k,v in result.items() if k not in ('segments','title')},'file_signature':signature})
+                database_seconds+=time.monotonic()-write_started
                 stats[status]+=1
                 completed=True
                 if status=='skipped':failure(path,result.get('reason') or 'no accepted text','SKIPPED')
@@ -226,6 +237,8 @@ def ingest_folder(library,config,extractor=extract_isolated,on_progress=None,on_
         stats.update(cancelled=True,processed=progress.processed,deletion_reconciliation='skipped because refresh was cancelled')
         progress.emit('Cancelled',root,force=True);return stats
     stats['processed']=progress.processed
+    checks_seconds=max(0,time.monotonic()-processing_started-extraction_seconds-database_seconds)
+    reconciliation_started=time.monotonic()
     progress.emit('Reconciling deletions / cleaning index',root,force=True)
     if cancel_event is not None and cancel_event.is_set():
         stats.update(cancelled=True,deletion_reconciliation='skipped because refresh was cancelled')
@@ -233,6 +246,9 @@ def ingest_folder(library,config,extractor=extract_isolated,on_progress=None,on_
     if not scan_errors and not (cancel_event is not None and cancel_event.is_set()):
         with library.db:stats['removed']=library.prune(collection,seen)
     else:stats['scan_errors']=scan_errors;stats['deletion_reconciliation']='skipped because traversal was incomplete'
+    stats['file_checks_seconds']=round(checks_seconds,3)
+    stats['extraction_seconds']=round(extraction_seconds,3)
+    stats['database_update_seconds']=round(database_seconds+time.monotonic()-reconciliation_started,3)
     progress.total=progress.processed;progress.emit('Complete',root,force=True)
     return stats
 
@@ -483,6 +499,11 @@ def last_source_refresh(db, source):
     return float(row[0]) if row else None
 
 
+def last_source_metrics(db, source):
+    row=db.execute('SELECT value FROM settings WHERE key=?',(refresh_key(source)+':metrics',)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
 def refresh(library,config,on_progress=None,cancel_event=None,*,selected=None,force=False):
     sources=config['sources']
     if selected is not None:
@@ -513,13 +534,16 @@ def refresh(library,config,on_progress=None,cancel_event=None,*,selected=None,fo
             with library.db:
                 library.db.execute('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)',
                                    (refresh_key(source),str(checked)))
+                db_metrics={key:report[key] for key in ('candidate_count','refresh_seconds') if key in report}
+                library.db.execute('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)',
+                                   (refresh_key(source)+':metrics',json.dumps(db_metrics)))
         report['last_checked']=last_source_refresh(library.db,source)
     order={source['name']:index for index,source in enumerate(sources)}
     return sorted(reports,key=lambda report:order.get(report['collection'],len(order)))
 
 
 def _refresh_sources(library,config,on_progress=None,cancel_event=None):
-    reports=[];manifests=[];started=time.monotonic();found=0;processed=0;frozen_total=None
+    reports=[];manifests=[];discovery_times={};started=time.monotonic();found=0;processed=0;frozen_total=None
     log=FailureLog(library.path.parent/'ingestion.log')
     def emit(phase,current=None,index=0,total=None,stats=None):
         if stats is None:stats={key:sum(r.get(key,0) for r in reports) for key in ('indexed','cached','extracted','skipped','errors')}
@@ -533,14 +557,21 @@ def _refresh_sources(library,config,on_progress=None,cancel_event=None):
             for index,source in enumerate(config['sources'],1):
                 check_cancel(cancel_event)
                 manifest=Inventory(library.path.parent);stack.callback(manifest.close)
+                previous_found=found
+                last_discovery_update=-float('inf')
                 def discovered(path,count):
-                    nonlocal found
-                    found=sum(m.count for _,_,m in manifests)+count
-                    emit('Finding candidates: '+str(found)+' found',path,index)
+                    nonlocal found,last_discovery_update
+                    found=previous_found+count
+                    now=time.monotonic()
+                    if now-last_discovery_update>=0.15:
+                        last_discovery_update=now
+                        emit('Finding candidates: '+str(found)+' found',path,index)
                 try:
+                    discovery_started=time.monotonic()
                     if source['type']=='folder':discover_folder(source,manifest,discovered,log.failure,cancel_event)
                     else:discover_clipper(library,source,manifest,discovered,cancel_event)
                     check_cancel(cancel_event)
+                    discovery_times[index]=time.monotonic()-discovery_started
                     manifests.append((index,source,manifest));found=sum(m.count for _,_,m in manifests)
                 except RefreshCancelled:raise
                 except Exception as error:
@@ -561,7 +592,12 @@ def _refresh_sources(library,config,on_progress=None,cancel_event=None):
                     if on_progress:on_progress(dict(event,collection='library',source_collection=source['name'],source_number=index,
                         source_count=len(config['sources']),processed=processed,total=total,found=found,stats=combined,elapsed_seconds=time.monotonic()-started))
                 try:
+                    processing_started=time.monotonic()
                     report=(ingest_folder if source['type']=='folder' else ingest_clipper)(library,source,on_progress=progress,on_failure=log.failure,inventory=manifest,cancel_event=cancel_event)
+                    processing_seconds=time.monotonic()-processing_started
+                    report.update(candidate_count=manifest.count,discovery_seconds=round(discovery_times[index],3),
+                                  processing_seconds=round(processing_seconds,3),
+                                  refresh_seconds=round(discovery_times[index]+processing_seconds,3))
                     processed=base+report.get('processed',last)
                     report['log_file']=str(log.path);reports.append(report)
                     if report.get('cancelled'):raise RefreshCancelled()
